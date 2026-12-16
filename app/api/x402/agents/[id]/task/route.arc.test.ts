@@ -8,6 +8,7 @@ vi.mock("@/lib/solana/x402", async (importOriginal) => ({ ...(await importOrigin
 vi.mock("@/lib/rails/arc/x402", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/rails/arc/x402")>()), requireArcPayment }))
 
 import { POST } from "@/app/api/x402/agents/[id]/task/route"
+import { HOSTED_HEADER, signHostedTask } from "@/lib/mcp/crypto"
 import { ARC_RECEIPTS_KEY, RECEIPTS_KEY, createMemoryReceiptBackend, readReceiptLog, setReceiptBackendForTests } from "@/lib/receipts/log"
 import { createMemoryStore, getKvStore, setKvStoreForTests } from "@/lib/security/kv-store"
 
@@ -70,6 +71,32 @@ describe("POST /api/x402/agents/[id]/task?network=arc", () => {
     requireArcPayment.mockResolvedValue({ ok: false, response: Response.json({ ok: false, pending: true }, { status: 409 }) })
     const res = await post({ task: "hola", agent })
     expect(res.status).toBe(409)
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it("refuses a signed hosted (MCP) task on Arc before charging: hosted mode pays on Solana only", async () => {
+    process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
+    process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
+    process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
+    const header = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: null })
+    const res = await POST(new Request("https://agentic-city.test/api/x402/agents/researcher/task?network=arc", {
+      method: "POST",
+      headers: { "content-type": "application/json", [HOSTED_HEADER]: header },
+      body: JSON.stringify({ task: "hola", agent: { name: "Investigadora", role: "Research", hosted: true } }),
+    }), { params: Promise.resolve({ id: "researcher" }) })
+    expect(res.status).toBe(400)
+    expect(requireArcPayment).not.toHaveBeenCalled()
+    expect(requirePayment).not.toHaveBeenCalled()
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it("still refuses an unsigned hosted task on Arc with 403, before charging", async () => {
+    process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
+    process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
+    process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
+    const res = await post({ task: "hola", agent: { hosted: true } })
+    expect(res.status).toBe(403)
+    expect(requireArcPayment).not.toHaveBeenCalled()
     expect(generate).not.toHaveBeenCalled()
   })
 })
