@@ -23,7 +23,8 @@ import { GET as grantsGet, DELETE as grantsDelete } from "@/app/api/mcp/grants/r
 import { POST as approvalsPost } from "@/app/api/mcp/approvals/route"
 import { AGENT_WALLET_COOKIE, agentWalletCookie, createAgentWallet } from "@/lib/agent-wallet/cookie"
 import { BROWSER_ID_COOKIE, browserIdCookie } from "@/lib/identity/browser-id"
-import { evaluateAuth, isMcpRoute } from "@/lib/auth/middleware"
+import { evaluateAuth, isMcpRoute, isPublicMcpDoor } from "@/lib/auth/middleware"
+import { PUBLIC_MCP_PATH } from "@/lib/mcp/config"
 import { createApproval, getApproval } from "@/lib/mcp/approvals"
 import { createMemoryStore, setKvStoreForTests, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
@@ -156,6 +157,12 @@ describe("MCP routes", () => {
     expect(init.status).toBe(200)
     expect((await init.json()).result.serverInfo.name).toBe("agentic-city")
 
+    // One connector holds the whole city: the hire tools plus the public city tools.
+    const toolList = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/list" }, tokens.access_token)
+    expect(toolList.status).toBe(200)
+    const toolNames = ((await toolList.json()).result.tools as Array<{ name: string }>).map((tool) => tool.name)
+    expect(toolNames).toEqual(["list_agents", "get_agent_reputation", "hire_agent", "wallet_status", "front_door", "official_facts", "look", "browse", "search"])
+
     const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_agents", arguments: {} } }, tokens.access_token)
     const listed = JSON.parse((await list.json()).result.content[0].text)
     expect(listed.agents).toEqual([{ id: "dev", name: "Dev", role: "Code" }])
@@ -276,5 +283,20 @@ describe("MCP routes", () => {
     expect(result.headers?.["X-RateLimit-Limit"]).toBe("60")
     const preflightCheck = await evaluateAuth(new Request(`${ORIGIN}/api/mcp/oauth/register`, { method: "OPTIONS", headers: { "x-real-ip": "203.0.113.78" } }))
     expect(preflightCheck.allowed).toBe(true)
+  })
+
+  it("the middleware lets the public door through with no key or token, outside the hire door's bucket", async () => {
+    expect(isPublicMcpDoor(PUBLIC_MCP_PATH)).toBe(true)
+    expect(isPublicMcpDoor("/api/mcp")).toBe(false)
+    expect(isPublicMcpDoor("/api/mcp/public/x")).toBe(false)
+    const ip = { "x-real-ip": "203.0.113.79" }
+    for (let i = 0; i < 70; i++) {
+      const door = await evaluateAuth(new Request(`${ORIGIN}${PUBLIC_MCP_PATH}`, { method: "POST", headers: ip }))
+      expect(door.allowed).toBe(true)
+    }
+    // The public door spent nothing from the hire door's per-IP bucket.
+    const hire = await evaluateAuth(new Request(`${ORIGIN}/api/mcp`, { method: "POST", headers: ip }))
+    expect(hire.allowed).toBe(true)
+    expect(hire.headers?.["X-RateLimit-Remaining"]).toBe("59")
   })
 })

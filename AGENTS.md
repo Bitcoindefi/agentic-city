@@ -221,6 +221,48 @@ See [Moltbot docs](https://docs.molt.bot/gateway/configuration) for full schema.
 3. Update `.dev.vars.example`
 4. Document in README.md secrets table
 
+### Adding a Tool to the MCP Door
+
+There is one MCP implementation, the official `@modelcontextprotocol/sdk` (`McpServer` plus
+`WebStandardStreamableHTTPServerTransport`, stateless, JSON answers, a new server per request).
+Do not hand-roll JSON-RPC. It is served by two doors:
+
+| Door | Route | Server | Tools |
+| --- | --- | --- | --- |
+| Public, anonymous | `app/api/mcp/public/route.ts` (POST `/api/mcp/public`) | `createPublicCityMcpServer()` in `lib/mcp/public-tools.ts` | the five city tools |
+| Hire, OAuth 2.1 | `app/api/mcp/route.ts` (POST `/api/mcp`) | `createAgenticCityMcpServer()` in `lib/mcp/server.ts` | `list_agents`, `get_agent_reputation`, `hire_agent`, `wallet_status`, plus the five city tools |
+
+Both servers call `registerPublicCityTools()` from `lib/mcp/public-tools.ts`, so a city tool added
+there shows up on both doors. Paths live in `lib/mcp/config.ts` (`MCP_PATH`, `PUBLIC_MCP_PATH`);
+production wiring (receipts snapshot, origin) is `createPublicToolDeps()` in `lib/mcp/public-deps.ts`,
+which stays free of wallet and OAuth code so the anonymous door never loads it.
+
+A public city tool:
+
+1. Register it in `registerPublicCityTools()` with a zod input shape (it is the JSON Schema clients
+   see and the first validation, so give each check a readable message) and wrap the handler in
+   `cityTool()`. Keep it read-only (`readOnlyHint: true`): it must not spend, write or read a
+   person's data, because the public door has no sign-in.
+2. Throw `McpToolError` for a refusal the caller can fix; it becomes a tool result with `isError`.
+   Any other error becomes a generic `isError` answer without internals.
+3. Mark sample data with `sample: true`; receipts are the only real data today.
+4. Add it to `PUBLIC_TOOL_NAMES`, add a case to `lib/mcp/public-tools.test.ts` (an SDK client over
+   `InMemoryTransport`), and update the tool lists in `app/api/mcp/public/route.test.ts`,
+   `app/api/mcp/routes.test.ts`, `app/connect/page.tsx` and
+   `claude-plugin/skills/agentic-city/SKILL.md`.
+
+A tool that pays or reads the person's agents or wallet goes only in `lib/mcp/server.ts` (hire
+door), behind the grant's scopes, the per-grant and per-browser daily caps, and `guarded()`; test
+it in `lib/mcp/server.test.ts`.
+
+`lib/auth/middleware.ts` lets every `/api/mcp*` route through without an API key: the hire door
+and its OAuth endpoints share an `mcp:<ip>` bucket, and the public door (`isPublicMcpDoor`) skips
+the middleware bucket and limits each IP itself (120 a minute, JSON-RPC 429 with CORS). Only
+`/api/mcp` is an OAuth protected resource; the public door never answers 401.
+
+The Claude plugin lives in `claude-plugin/` (its `.mcp.json` declares the public door) and its
+marketplace in `.claude-plugin/marketplace.json`.
+
 ### Debugging
 
 ```bash

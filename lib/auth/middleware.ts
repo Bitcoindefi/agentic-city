@@ -405,6 +405,15 @@ export function isMcpRoute(pathname: string): boolean {
   return pathname === "/api/mcp" || pathname.startsWith("/api/mcp/");
 }
 
+/**
+ * The public MCP door (PUBLIC_MCP_PATH in lib/mcp/config.ts): anonymous and read-only. It needs
+ * no API key and no Bearer, and it limits each IP itself (answering in JSON-RPC, with CORS), so
+ * the middleware lets it through without spending the hire door's MCP bucket.
+ */
+export function isPublicMcpDoor(pathname: string): boolean {
+  return pathname === "/api/mcp/public";
+}
+
 function evaluateRateLimit(
   authResult: VerificationResult,
   clientIp: string,
@@ -533,6 +542,9 @@ export async function evaluateAuth(
   const method = req.method.toUpperCase();
 
   if (isMcpRoute(pathname)) {
+    if (isPublicMcpDoor(pathname)) {
+      return { allowed: true, status: 200, tier: "no_key", scopes: [], isAdmin: false };
+    }
     const anonymous = { valid: false, tier: "free" as ApiKeyTier, scopes: [] as string[], isAdmin: false };
     const limit = evaluateRateLimit(anonymous, `mcp:${getClientIp(req)}`);
     return { allowed: limit.allowed, status: limit.status, error: limit.error, tier: "no_key", scopes: [], isAdmin: false, headers: limit.headers };

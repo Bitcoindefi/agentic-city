@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { authenticateAccessToken, type AuthenticatedGrant } from "@/lib/mcp/oauth"
+import { PUBLIC_TOOL_NAMES } from "@/lib/mcp/public-tools"
 import { createAgenticCityMcpServer, type McpToolDeps } from "@/lib/mcp/server"
 import type { PaidFetch } from "@/lib/orchestration/wallet"
 import { createMemoryStore } from "@/lib/security/kv-store"
@@ -35,6 +36,7 @@ describe("Agentic City MCP tools", () => {
       hostedReady: true,
       ownerTag: null,
       reputation: vi.fn(async (agentId: string) => ({ agentId, asset: "Asset1", registered: true, explorerUrl: "https://explorer/asset", reputation: { averageScore: 90, totalFeedbacks: 2 } })),
+      city: { origin: ORIGIN, loadReceipts: async () => [], env: {} },
     }
     const server = createAgenticCityMcpServer(deps, auth)
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
@@ -58,11 +60,24 @@ describe("Agentic City MCP tools", () => {
     vi.restoreAllMocks()
   })
 
-  it("lists the four tools with instructions", async () => {
+  it("lists the four hire tools plus the city's public tools, with instructions", async () => {
     const client = await connect()
     const { tools } = await client.listTools()
-    expect(tools.map((tool) => tool.name).sort()).toEqual(["get_agent_reputation", "hire_agent", "list_agents", "wallet_status"])
+    const names = tools.map((tool) => tool.name)
+    expect(names.slice(0, 4)).toEqual(["list_agents", "get_agent_reputation", "hire_agent", "wallet_status"])
+    expect(names.slice(4)).toEqual([...PUBLIC_TOOL_NAMES])
+    expect(tools.filter((tool) => (PUBLIC_TOOL_NAMES as readonly string[]).includes(tool.name)).every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true)
     expect(client.getInstructions()).toContain("x402")
+    expect(client.getInstructions()).toContain("front_door")
+  })
+
+  it("serves the city's public tools to any scope, naming both doors", async () => {
+    const client = await connect("agents:hire")
+    const facts = JSON.parse((await call(client, "official_facts")).content[0].text)
+    expect(facts.mcp).toEqual({ public: `${ORIGIN}/api/mcp/public`, hire: `${ORIGIN}/api/mcp` })
+    const browse = await call(client, "browse")
+    expect(browse.isError).toBeFalsy()
+    expect(JSON.parse(browse.content[0].text)).toMatchObject({ total: 0, receipts: [] })
   })
 
   it("list_agents returns the default roster when no team was shared", async () => {

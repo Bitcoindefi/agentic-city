@@ -6,7 +6,13 @@ import { readCaps, usdcToMicro, type OrchestratorCaps } from "@/lib/orchestratio
 // registers itself (RFC 7591), the person approves it in their browser (their cookies say who
 // they are, no account needed) and the client gets short-lived bearer tokens.
 
+/** The OAuth hire door: the city's public tools plus the person's agents (list, reputation, hire, wallet). */
 export const MCP_PATH = "/api/mcp"
+/**
+ * The public door: anonymous and read-only, only the city's public tools. It is not an OAuth
+ * protected resource: it never answers 401, and no metadata names it.
+ */
+export const PUBLIC_MCP_PATH = "/api/mcp/public"
 export const MCP_SERVER_NAME = "agentic-city"
 
 export const SCOPES = {

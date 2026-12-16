@@ -4,16 +4,22 @@ import { z } from "zod"
 import { SCOPES } from "@/lib/mcp/config"
 import { hireOverMcp, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
 import type { AuthenticatedGrant } from "@/lib/mcp/oauth"
+import { CITY_INSTRUCTIONS, registerPublicCityTools, type PublicToolDeps } from "@/lib/mcp/public-tools"
 import { rosterFor } from "@/lib/mcp/roster"
 import { microToUsdc } from "@/lib/orchestration/budget"
 import type { IdentityStatus } from "@/lib/solana/agent-identity"
 
-// The MCP tools, built per request around one authenticated grant (stateless server: every
-// request carries its bearer token, there is no session to keep between serverless instances).
-// Every failure comes back as a readable tool result with isError, never as a stack trace.
+// The hire door's MCP server (/api/mcp), built per request around one authenticated grant
+// (stateless server: every request carries its bearer token, there is no session to keep between
+// serverless instances). It offers the person's agents (list_agents, get_agent_reputation,
+// hire_agent, wallet_status) plus the city's public read-only tools from lib/mcp/public-tools.ts,
+// so one connector holds the whole city. Every failure comes back as a readable tool result with
+// isError, never as a stack trace.
 
 export type McpToolDeps = McpHireDeps & {
   reputation: (agentId: string, ownerTag: string | null) => Promise<IdentityStatus>
+  /** The city's public tools (front_door, official_facts, look, browse, search). */
+  city: PublicToolDeps
 }
 
 function text(value: string): CallToolResult {
@@ -42,7 +48,8 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
       instructions:
         "Agentic City lets you hire the person's AI agents. Each hire is a real x402 payment of " +
         `${microToUsdc(deps.priceMicro)} USDC on Solana devnet from the person's agents' wallet, within the daily cap they approved. ` +
-        "Call list_agents first, hire only when an agent's role is needed, and show the person the receipt (tx and explorer link).",
+        "Call list_agents first, hire only when an agent's role is needed, and show the person the receipt (tx and explorer link). " +
+        `The city's public tools are here too. ${CITY_INSTRUCTIONS}`,
     },
   )
   const { grant } = auth
@@ -130,6 +137,9 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
     if (!canRead) return failure("This connection was approved without scope agents:read.")
     return text(JSON.stringify(await walletStatus(deps, auth), null, 2))
   }))
+
+  // The city's public tools need no scope: they read the same facts the anonymous door serves.
+  registerPublicCityTools(server, deps.city)
 
   return server
 }
