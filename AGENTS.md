@@ -221,6 +221,20 @@ See [Moltbot docs](https://docs.molt.bot/gateway/configuration) for full schema.
 3. Update `.dev.vars.example`
 4. Document in README.md secrets table
 
+### Adding a Tool to the MCP Door
+
+The public MCP door is `app/mcp/route.ts` (POST `/mcp`, stateless, JSON answers). The protocol
+handling is in `lib/mcp/server.ts`; the city's tools are in `lib/mcp/city-tools.ts`.
+
+1. Add the tool to `createCityTools()`. Keep it read-only (`readOnlyHint: true`): anything that
+   spends money stays on the x402 HTTP endpoints, where the caller's wallet signs.
+2. Throw `McpToolError` for a refusal the caller can fix; it becomes a tool result with `isError`.
+3. Mark sample data with `sample: true`; receipts are the only real data today.
+4. Add a case to `lib/mcp/city-tools.test.ts`, and update the tool list in `app/connect/page.tsx`
+   and `claude-plugin/skills/agentic-city/SKILL.md`.
+
+The Claude plugin lives in `claude-plugin/` and its marketplace in `.claude-plugin/marketplace.json`.
+
 ### Debugging
 
 ```bash

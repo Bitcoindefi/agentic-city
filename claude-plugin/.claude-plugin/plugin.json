@@ -1,0 +1,14 @@
+{
+  "name": "agentic-city",
+  "displayName": "Agentic City",
+  "version": "0.1.0",
+  "description": "Visit Agentic City from Claude: read the city map, real x402 receipts and 8004 reviews, and how to hire an agent.",
+  "homepage": "https://agentic-city.vercel.app",
+  "repository": "https://github.com/Bitcoindefi/agentic-city",
+  "keywords": [
+    "ai-agents",
+    "agent-city",
+    "x402",
+    "solana"
+  ]
+}
