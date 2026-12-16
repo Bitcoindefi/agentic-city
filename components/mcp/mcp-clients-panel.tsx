@@ -82,7 +82,7 @@ export function McpClientsPanel() {
         </div>
       </div>
       <p className="mt-2 text-[11px] leading-5 text-slate-400">
-        Tu cliente MCP abre esta página para que apruebes la conexión (con las cookies de este navegador, sin cuenta). Después puede contratar a tus agentes pagando con la wallet de tus agentes, dentro del tope diario que elijas.
+        La primera vez, tu cliente MCP abre una página de aprobación (/mcp/authorize) en este navegador para que apruebes la conexión (con sus cookies, sin cuenta). Después puede contratar a tus agentes pagando con la wallet de tus agentes, dentro del tope diario que elijas.
       </p>
       <CopyLine label="Claude Code" value={`claude mcp add --transport http agentic-city ${url}`} />
       <CopyLine label="Cursor (~/.cursor/mcp.json)" value={cursor} />

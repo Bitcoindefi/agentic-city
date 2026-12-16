@@ -78,6 +78,7 @@ describe("POST /api/x402/agents/[id]/task?network=arc", () => {
     process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
     process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
     process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
+    process.env.MCP_HOSTED_ENABLED = "true"
     const header = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: null })
     const res = await POST(new Request("https://agentic-city.test/api/x402/agents/researcher/task?network=arc", {
       method: "POST",
@@ -94,6 +95,7 @@ describe("POST /api/x402/agents/[id]/task?network=arc", () => {
     process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
     process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
     process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
+    process.env.MCP_HOSTED_ENABLED = "true"
     const res = await post({ task: "hola", agent: { hosted: true } })
     expect(res.status).toBe(403)
     expect(requireArcPayment).not.toHaveBeenCalled()

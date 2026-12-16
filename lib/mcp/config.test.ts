@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { authorizationServerMetadata, clampGrantCap, defaultGrantCapMicro, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
+import { authorizationServerMetadata, clampGrantCap, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
 import { DEFAULT_ROSTER, findAgent, hostedConnection, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
 
 describe("MCP config", () => {
@@ -63,11 +63,25 @@ describe("MCP roster", () => {
     expect(findAgent(DEFAULT_ROSTER, "ghost")).toBeNull()
   })
 
-  it("configures the hosted model from env, off without a key", () => {
+  it("configures the hosted model from env, off without an explicit opt-in", () => {
     expect(hostedConnection({})).toBeNull()
-    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345" })).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "gw-key-12345" })
+    // AI_GATEWAY_API_KEY alone (set for other features) does not switch hosted hiring on.
+    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345" })).toBeNull()
+    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "yes" })).toBeNull()
+    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "true" })).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "gw-key-12345" })
+    expect(hostedConnection({ MCP_AGENT_API_KEY: "mcp-key-12345" })).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "mcp-key-12345" })
+    expect(hostedConnection({ MCP_AGENT_API_KEY: "mcp-key-12345", MCP_HOSTED_ENABLED: "false" })).toBeNull()
+    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "true", MCP_AGENT_PROVIDER: "openrouter" })).toBeNull()
     expect(hostedConnection({ MCP_AGENT_PROVIDER: "openrouter", MCP_AGENT_MODEL: "x/y", MCP_AGENT_API_KEY: "or-key-12345", AI_GATEWAY_API_KEY: "ignored-123" })).toEqual({ provider: "openrouter", model: "x/y", apiKey: "or-key-12345" })
     expect(hostedConnection({ MCP_AGENT_PROVIDER: "openrouter", AI_GATEWAY_API_KEY: "gw-key-12345" })).toBeNull()
     expect(hostedConnection({ MCP_AGENT_PROVIDER: "nope", MCP_AGENT_API_KEY: "k-12345678" })).toBeNull()
+  })
+
+  it("reads the server-wide daily ceiling on hosted hires", () => {
+    expect(hostedHiresPerDay({})).toBe(DEFAULT_HOSTED_MAX_HIRES_PER_DAY)
+    expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "50" })).toBe(50)
+    expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })).toBe(0)
+    expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "-3" })).toBe(DEFAULT_HOSTED_MAX_HIRES_PER_DAY)
+    expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "lots" })).toBe(DEFAULT_HOSTED_MAX_HIRES_PER_DAY)
   })
 })

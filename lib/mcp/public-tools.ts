@@ -20,6 +20,23 @@ export const CITY_MCP_VERSION = "0.2.0"
 const DEFAULT_FACILITATOR_URL = "https://x402.org/facilitator"
 const MAX_BROWSE_PAGE = 50
 
+/**
+ * The facilitator URL as the public door may show it: scheme, host and path only. An operator
+ * can put an API key in X402_FACILITATOR_URL (userinfo or query string) for a keyed
+ * facilitator; that must never reach an anonymous caller. Anything unparsable shows the default.
+ */
+export function publicFacilitatorUrl(value: string | undefined): string {
+  const raw = value?.trim()
+  if (!raw) return DEFAULT_FACILITATOR_URL
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== "https:" && url.protocol !== "http:") return DEFAULT_FACILITATOR_URL
+    return `${url.origin}${url.pathname === "/" ? "" : url.pathname}`
+  } catch {
+    return DEFAULT_FACILITATOR_URL
+  }
+}
+
 export interface PublicToolDeps {
   /** Public origin of this deployment, e.g. https://agentic-city.vercel.app */
   origin: string
@@ -264,7 +281,7 @@ export function registerPublicCityTools(server: McpServer, deps: PublicToolDeps)
         asset: "USDC",
         assetAddress: SOLANA_RAIL.asset,
         taskPrice: AGENT_TASK_PRICE,
-        facilitator: deps.env.X402_FACILITATOR_URL?.trim() || DEFAULT_FACILITATOR_URL,
+        facilitator: publicFacilitatorUrl(deps.env.X402_FACILITATOR_URL),
         hireEndpoint: `${origin}/api/x402/agents/{agentId}/task`,
       },
       arc: arc ? { enabled: true, network: ARC_RAIL.caip2, networkLabel: ARC_RAIL.label, assetAddress: ARC_RAIL.asset, hireEndpoint: `${origin}/api/x402/agents/{agentId}/task?network=arc` } : { enabled: false },

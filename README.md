@@ -101,17 +101,22 @@ Connected clients are listed, and can be disconnected, in the Wallet tab or at `
   cap, which it shares with the chat). Above it nothing is paid and the client gets a link so
   you can approve that hire in the browser.
 - **Hosted model.** Agents hired through MCP answer with a server model (`MCP_AGENT_MODEL`,
-  default `openai/gpt-4o-mini` through Vercel AI Gateway with `AI_GATEWAY_API_KEY` or
-  `MCP_AGENT_API_KEY`); without that key `hire_agent` is off. The paid task endpoint only runs
-  the hosted model for a request signed by this server (a 5-minute HMAC header bound to the
-  agent, the task and the owner), and only on the Solana rail.
+  default `openai/gpt-4o-mini` through Vercel AI Gateway). It is off unless the operator opts
+  in: set `MCP_AGENT_API_KEY`, or `MCP_HOSTED_ENABLED=true` to reuse `AI_GATEWAY_API_KEY`
+  (that key alone does not switch it on). The paid task endpoint only runs the hosted model for
+  a request signed by this server (a 5-minute HMAC header bound to the agent, the task and the
+  owner), and only on the Solana rail. Hires are paid in devnet USDC, which does not cover the
+  model cost, so the server also stops at `MCP_HOSTED_MAX_HIRES_PER_DAY` hosted hires per UTC
+  day across every client (200 by default).
 - **Public door limits.** CORS is open (`*`) and each IP gets 120 requests a minute; over that it
   answers a JSON-RPC error with `Retry-After`.
 
 | Variable | Purpose |
 | --- | --- |
 | `BETTER_AUTH_SECRET` (or `CONNECTIONS_SECRET`) | Server secret for tokens, wallet-key wrapping and the hosted-task signature |
-| `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted model for MCP hires (falls back to `AI_GATEWAY_API_KEY`) |
+| `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted model for MCP hires (setting the key turns hiring on) |
+| `MCP_HOSTED_ENABLED` | `true` reuses `AI_GATEWAY_API_KEY` for hosted hires; `false` turns them off |
+| `MCP_HOSTED_MAX_HIRES_PER_DAY` | Server-wide hosted hires per UTC day (default 200, `0` stops them) |
 | `MCP_GRANT_MAX_USDC_PER_DAY` | Default daily cap per connection |
 | `MCP_PUBLIC_ORIGIN` | Public origin used in OAuth metadata and in the addresses the tools give (optional) |
 
@@ -171,7 +176,7 @@ payment once it runs on mainnet. While on devnet the take rate is 0%.
 - Runs on Solana **devnet** today. Mainnet USDC comes after a security review.
 - The project started on Stellar as Open Stellar and moved to Solana for x402, 8004 and the
   agent ecosystem. The old Stellar code paths stay behind `NEXT_PUBLIC_ENABLE_STELLAR` (off).
-- Next: mainnet, a 3D city view, and more agent providers.
+- Next: mainnet and more agent providers.
 
 ## Repository map
 

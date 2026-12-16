@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { createPublicCityMcpServer, PUBLIC_TOOL_NAMES } from "@/lib/mcp/public-tools"
+import { createPublicCityMcpServer, PUBLIC_TOOL_NAMES, publicFacilitatorUrl } from "@/lib/mcp/public-tools"
 import type { ReceiptRecord } from "@/lib/receipts/log"
 
 const ORIGIN = "https://city.test"
@@ -35,8 +35,8 @@ const records = [
 
 type ToolResult = { isError?: boolean; structuredContent?: Record<string, unknown>; content: Array<{ type: string; text: string }> }
 
-async function connect(loadReceipts: () => Promise<ReceiptRecord[]> = async () => records): Promise<Client> {
-  const server = createPublicCityMcpServer({ origin: ORIGIN, loadReceipts, env: {} })
+async function connect(loadReceipts: () => Promise<ReceiptRecord[]> = async () => records, env: Record<string, string | undefined> = {}): Promise<Client> {
+  const server = createPublicCityMcpServer({ origin: ORIGIN, loadReceipts, env })
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
   await server.connect(serverSide)
   const client = new Client({ name: "test", version: "1.0.0" })
@@ -94,6 +94,26 @@ describe("city MCP tools (public door)", () => {
       arc: { enabled: false },
     })
     expect(String(facts.writes)).toContain("None")
+    expect(facts.payments).toMatchObject({ facilitator: "https://x402.org/facilitator" })
+  })
+
+  it("never shows credentials from X402_FACILITATOR_URL to an anonymous caller", async () => {
+    const keyed = await connect(async () => records, { X402_FACILITATOR_URL: "https://user:pa55@fac.example/x?key=SEKRET#frag" })
+    const result = await keyed.callTool({ name: "official_facts", arguments: {} }) as ToolResult
+    expect(result.structuredContent).toMatchObject({ payments: { facilitator: "https://fac.example/x" } })
+    const text = JSON.stringify(result)
+    expect(text).not.toContain("SEKRET")
+    expect(text).not.toContain("pa55")
+    expect(text).not.toContain("user:")
+  })
+
+  it("sanitizes the facilitator URL to scheme, host and path", () => {
+    expect(publicFacilitatorUrl(undefined)).toBe("https://x402.org/facilitator")
+    expect(publicFacilitatorUrl("   ")).toBe("https://x402.org/facilitator")
+    expect(publicFacilitatorUrl("not a url")).toBe("https://x402.org/facilitator")
+    expect(publicFacilitatorUrl("javascript:alert(1)")).toBe("https://x402.org/facilitator")
+    expect(publicFacilitatorUrl("https://fac.example/")).toBe("https://fac.example")
+    expect(publicFacilitatorUrl("https://fac.example:8443/v2?api_key=k")).toBe("https://fac.example:8443/v2")
   })
 
   it("looks at the map, a district and a service, marking sample data", async () => {

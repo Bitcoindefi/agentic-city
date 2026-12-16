@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { decideApproval, getApproval } from "@/lib/mcp/approvals"
 import { HIRES_PER_GRANT_PER_MINUTE } from "@/lib/mcp/config"
 import { HOSTED_HEADER, newDataKey, verifyHostedTask } from "@/lib/mcp/crypto"
-import { grantLedger, grantSigner, hireOverMcp, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
+import { grantLedger, grantSigner, hireOverMcp, HOSTED_LEDGER, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
 import { authenticateAccessToken, type AuthenticatedGrant } from "@/lib/mcp/oauth"
-import { spentToday } from "@/lib/orchestration/budget"
+import { LEDGER_STEP_MICRO, spentToday } from "@/lib/orchestration/budget"
 import type { PaidFetch } from "@/lib/orchestration/wallet"
 import { createMemoryStore, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
@@ -157,6 +157,39 @@ describe("hiring over MCP", () => {
     const paid = await hireOverMcp(deps, auth, { agentId: "researcher", task: "dos" })
     expect(paid).toMatchObject({ ok: false, receipt: { transaction: TX }, message: expect.stringContaining("could not finish") })
     expect(await spentToday(store, UID)).toBe(10_000)
+  })
+
+  it("stops at the server-wide daily ceiling on hosted hires, which an approval does not lift", async () => {
+    await setup({ capMicro: 10_000 })
+    deps.hostedHiresPerDay = 1
+    expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(true)
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(LEDGER_STEP_MICRO)
+    const over = await hireOverMcp(deps, auth, { agentId: "researcher", task: "dos" })
+    const id = over.ok ? "" : over.approvalId as string
+    expect(id).not.toBe("")
+    await decideApproval(store, id, UID, "approve")
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "dos", approvalId: id })).toMatchObject({ ok: false, message: expect.stringContaining("limit of 1 hires over MCP") })
+    // Refused before paying: the browser and client ledgers got their reservations back.
+    expect(paidFetch).toHaveBeenCalledTimes(1)
+    expect(await spentToday(store, UID)).toBe(10_000)
+    expect(await spentToday(store, grantLedger(auth.grant.id))).toBe(10_000)
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(LEDGER_STEP_MICRO)
+    // The approval was given back, so it can be used once the ceiling allows.
+    expect((await getApproval(store, id))?.status).toBe("approved")
+
+    await setup()
+    deps.hostedHiresPerDay = 0
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("Nothing was paid") })
+    expect(paidFetch).not.toHaveBeenCalled()
+    expect(await spentToday(store, UID)).toBe(0)
+    expect(await spentToday(store, grantLedger(auth.grant.id))).toBe(0)
+  })
+
+  it("a failed payment gives the hosted ceiling its hire back", async () => {
+    await setup()
+    paidFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "facilitator down" }), { status: 402 }))
+    expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(false)
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
   })
 
   it("limits hires per minute", async () => {

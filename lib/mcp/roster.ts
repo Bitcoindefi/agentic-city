@@ -54,14 +54,19 @@ export const DEFAULT_HOSTED_MODEL = "openai/gpt-4o-mini"
 
 /**
  * The model that answers hires made over MCP. MCP_AGENT_PROVIDER (default vercel-ai-gateway),
- * MCP_AGENT_MODEL (default openai/gpt-4o-mini) and MCP_AGENT_API_KEY, which falls back to
- * AI_GATEWAY_API_KEY for the gateway. Null when no key is configured: hiring is then off.
+ * MCP_AGENT_MODEL (default openai/gpt-4o-mini) and MCP_AGENT_API_KEY. Hosted hires spend the
+ * operator's model key and are paid in devnet USDC, so they need an explicit opt-in: either
+ * MCP_AGENT_API_KEY, or MCP_HOSTED_ENABLED=true to reuse AI_GATEWAY_API_KEY for the gateway.
+ * MCP_HOSTED_ENABLED=false turns hosting off whatever keys are set. Null means hiring is off.
  */
 export function hostedConnection(env: Record<string, string | undefined> = process.env): ByokModelConnection | null {
+  const flag = env.MCP_HOSTED_ENABLED?.trim().toLowerCase()
+  if (flag === "false") return null
   const provider = (env.MCP_AGENT_PROVIDER?.trim() || "vercel-ai-gateway") as ByokProviderId
   if (!(provider in BYOK_PROVIDERS)) return null
   const model = env.MCP_AGENT_MODEL?.trim() || DEFAULT_HOSTED_MODEL
-  const apiKey = env.MCP_AGENT_API_KEY?.trim() || (provider === "vercel-ai-gateway" ? env.AI_GATEWAY_API_KEY?.trim() : "") || ""
+  const gatewayFallback = flag === "true" && provider === "vercel-ai-gateway" ? env.AI_GATEWAY_API_KEY?.trim() : ""
+  const apiKey = env.MCP_AGENT_API_KEY?.trim() || gatewayFallback || ""
   if (apiKey.length < 8) return null
   return { provider, model, apiKey }
 }

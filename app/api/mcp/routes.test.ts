@@ -74,6 +74,7 @@ describe("MCP routes", () => {
     delete process.env.ORCHESTRATOR_X402_BASE_URL
     process.env.BETTER_AUTH_SECRET = "mcp-routes-secret"
     process.env.AI_GATEWAY_API_KEY = "gw-test-key-123"
+    process.env.MCP_HOSTED_ENABLED = "true"
     store = createMemoryStore()
     setKvStoreForTests(store)
     rpcState.current = (await fakeWalletRpc()).rpc

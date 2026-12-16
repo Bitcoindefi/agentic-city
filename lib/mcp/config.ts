@@ -43,6 +43,19 @@ export const GRANT_CAP_CHOICES = ["0.05", "0.1", "0.2", "0.5"] as const
 
 export const MAX_GRANTS_PER_BROWSER = 10
 export const HIRES_PER_GRANT_PER_MINUTE = 6
+/**
+ * Server-wide ceiling on hosted hires per UTC day, across every grant and browser. Each hosted
+ * hire spends the operator's model key while the caller pays in devnet USDC, and new browser
+ * ids cost nothing, so the per-grant and per-browser caps alone do not bound that spend.
+ */
+export const DEFAULT_HOSTED_MAX_HIRES_PER_DAY = 200
+
+/** MCP_HOSTED_MAX_HIRES_PER_DAY (a whole number, 0 stops hosted hires), else the default. */
+export function hostedHiresPerDay(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.MCP_HOSTED_MAX_HIRES_PER_DAY?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_HOSTED_MAX_HIRES_PER_DAY
+  return Number.parseInt(raw, 10)
+}
 
 /** Cap for one grant: the configured default, never above the browser's daily cap. */
 export function defaultGrantCapMicro(env: Record<string, string | undefined> = process.env, caps: OrchestratorCaps = readCaps(env)): number {

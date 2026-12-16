@@ -1,5 +1,5 @@
 import { createWalletRpc, serverRpcUrl } from "@/lib/agent-wallet/chain"
-import { publicOrigin } from "@/lib/mcp/config"
+import { hostedHiresPerDay, publicOrigin } from "@/lib/mcp/config"
 import { createPublicToolDeps } from "@/lib/mcp/public-deps"
 import type { McpToolDeps } from "@/lib/mcp/server"
 import { hostedConnection } from "@/lib/mcp/roster"
@@ -24,6 +24,7 @@ export function createMcpDeps(requestUrl: string, uid: string, env: Record<strin
     rpc: createWalletRpc(rpcUrl),
     paidFetchFor: (signer) => createOrchestratorFetch(signer, { maxAtomic: BigInt(priceMicro), rpcUrl }),
     hostedReady: Boolean(hostedConnection(env)),
+    hostedHiresPerDay: hostedHiresPerDay(env),
     ownerTag: browserOwner(uid)?.tag ?? null,
     reputation: (agentId, ownerTag) => getIdentityStatus({ id: agentId, ownerTag }),
     city: createPublicToolDeps(requestUrl, env),

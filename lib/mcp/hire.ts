@@ -2,11 +2,11 @@ import { createKeyPairSignerFromPrivateKeyBytes, type KeyPairSigner } from "@sol
 import { getUsdcBalance, type WalletRpc } from "@/lib/agent-wallet/chain"
 import { takeLimits } from "@/lib/agent-wallet/limits"
 import { createApproval, releaseApproval, redeemApproval, type ApprovalReason } from "@/lib/mcp/approvals"
-import { HIRES_PER_GRANT_PER_MINUTE, SCOPES } from "@/lib/mcp/config"
+import { DEFAULT_HOSTED_MAX_HIRES_PER_DAY, HIRES_PER_GRANT_PER_MINUTE, SCOPES } from "@/lib/mcp/config"
 import { HOSTED_HEADER, signHostedTask } from "@/lib/mcp/crypto"
 import { openGrantSeed, type AuthenticatedGrant } from "@/lib/mcp/oauth"
 import { findAgent, rosterFor, type McpAgent } from "@/lib/mcp/roster"
-import { microToUsdc, releaseDaily, reserveDaily, spentToday, type OrchestratorCaps, type Reservation } from "@/lib/orchestration/budget"
+import { LEDGER_STEP_MICRO, microToUsdc, releaseDaily, reserveDaily, spentToday, type OrchestratorCaps, type Reservation } from "@/lib/orchestration/budget"
 import { payAgentTask, type HopReceipt, type PaidFetch } from "@/lib/orchestration/wallet"
 import type { KvStore } from "@/lib/security/kv-store"
 
@@ -29,6 +29,8 @@ export type McpHireDeps = {
   hostedReady: boolean
   /** The 8004 owner tag of the browser that approved the client. */
   ownerTag: string | null
+  /** Server-wide hosted hires per UTC day (default DEFAULT_HOSTED_MAX_HIRES_PER_DAY). */
+  hostedHiresPerDay?: number
   now?: () => Date
 }
 
@@ -40,6 +42,9 @@ export type HireOutcome =
 export function grantLedger(grantId: string): string {
   return `mcp:${grantId}`
 }
+
+/** The server-wide ledger of hosted hires, counted one ledger step per hire. */
+export const HOSTED_LEDGER = "mcp:hosted"
 
 export function approveUrl(origin: string, approvalId: string): string {
   return `${origin}/mcp/approve?id=${approvalId}`
@@ -134,6 +139,15 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
       }
       reservations.push(shared)
     }
+    // The server's own ceiling on hosted model spend, which no approval lifts.
+    const maxHosted = deps.hostedHiresPerDay ?? DEFAULT_HOSTED_MAX_HIRES_PER_DAY
+    const hosted = await reserveDaily(deps.store, HOSTED_LEDGER, LEDGER_STEP_MICRO, maxHosted * LEDGER_STEP_MICRO, deps.now?.())
+    if (!hosted.ok) {
+      await release(deps.store, reservations)
+      if (approvalId) await releaseApproval(deps.store, approvalId).catch(() => undefined)
+      return { ok: false, message: `This server reached its limit of ${maxHosted} hires over MCP for today (UTC); the hosted model runs on the operator's key. Try again tomorrow. Nothing was paid.` }
+    }
+    reservations.push(hosted)
   } catch {
     await release(deps.store, reservations)
     if (approvalId) await releaseApproval(deps.store, approvalId).catch(() => undefined)

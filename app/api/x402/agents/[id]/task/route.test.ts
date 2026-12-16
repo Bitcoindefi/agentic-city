@@ -110,6 +110,7 @@ describe("POST /api/x402/agents/[id]/task", () => {
     beforeEach(() => {
       process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
       process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
+      process.env.MCP_HOSTED_ENABLED = "true"
       delete process.env.MCP_AGENT_API_KEY
       delete process.env.MCP_AGENT_MODEL
       delete process.env.MCP_AGENT_PROVIDER
@@ -141,8 +142,12 @@ describe("POST /api/x402/agents/[id]/task", () => {
       expect((await hosted({ task: "hola", agent: { hosted: true } }, null)).status).toBe(403)
       const forOther = signHostedTask({ agentId: "writer", task: "hola", ownerTag: null })
       expect((await hosted({ task: "hola", agent: { hosted: true } }, forOther)).status).toBe(403)
-      delete process.env.AI_GATEWAY_API_KEY
       const ok = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: null })
+      // AI_GATEWAY_API_KEY without the explicit opt-in does not run the hosted model.
+      delete process.env.MCP_HOSTED_ENABLED
+      expect((await hosted({ task: "hola", agent: { hosted: true } }, ok)).status).toBe(503)
+      process.env.MCP_HOSTED_ENABLED = "true"
+      delete process.env.AI_GATEWAY_API_KEY
       expect((await hosted({ task: "hola", agent: { hosted: true } }, ok)).status).toBe(503)
       expect(requirePayment).not.toHaveBeenCalled()
     })
