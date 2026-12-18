@@ -10,6 +10,13 @@ vi.mock("@/lib/orchestration/wallet", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/orchestration/wallet")>()),
   createOrchestratorFetch: () => paidState.fetch,
 }))
+// Google sign-in: no session unless a test signs the person in.
+const userAuth = vi.hoisted(() => ({ getSessionUser: vi.fn(), isGoogleConfigured: vi.fn() }))
+vi.mock("@/lib/auth/user-auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/auth/user-auth")>()),
+  getSessionUser: userAuth.getSessionUser,
+  isGoogleConfigured: userAuth.isGoogleConfigured,
+}))
 
 import { POST as mcpPost, GET as mcpGet, DELETE as mcpDelete, OPTIONS as mcpOptions } from "@/app/api/mcp/route"
 import { GET as prmRoot, OPTIONS as prmOptions } from "@/app/.well-known/oauth-protected-resource/route"
@@ -28,7 +35,7 @@ import { seal } from "@/lib/connections/sealed-cookie"
 import { evaluateAuth, isMcpRoute, isPublicMcpDoor } from "@/lib/auth/middleware"
 import { PUBLIC_MCP_PATH } from "@/lib/mcp/config"
 import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
-import { browserOwner } from "@/lib/solana/agent-owner"
+import { browserOwner, ownerTagFor } from "@/lib/solana/agent-owner"
 import { createApproval, getApproval } from "@/lib/mcp/approvals"
 import { createMemoryStore, setKvStoreForTests, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
@@ -93,6 +100,8 @@ describe("MCP routes", () => {
     rpcState.current = (await fakeWalletRpc()).rpc
     paidState.fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, result: "respuesta", receipt: { transaction: "sigABC" } })))
     vi.spyOn(console, "error").mockImplementation(() => undefined)
+    userAuth.getSessionUser.mockReset().mockResolvedValue(null)
+    userAuth.isGoogleConfigured.mockReset().mockReturnValue(false)
   })
   afterEach(() => {
     process.env = { ...env }
@@ -325,7 +334,7 @@ describe("MCP routes", () => {
     expect(stored).not.toContain(PERSON_KEY)
 
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies, origin: "https://evil.example" } }))).status).toBe(403)
-    expect(await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`))).json()).toEqual({ ok: true, clients: [] })
+    expect(await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`))).json()).toEqual({ ok: true, clients: [], google: { enabled: false, signedIn: false } })
 
     const del = (body: unknown, headers: Record<string, string>) => grantsDelete(new Request(`${ORIGIN}/api/mcp/grants`, { method: "DELETE", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }))
     expect((await del({ id: listed.clients[0].id }, { cookie: cookies })).status).toBe(403) // no Origin: not strict same-origin
@@ -339,6 +348,85 @@ describe("MCP routes", () => {
     setKvStoreForTests({ ...store, get: vi.fn().mockRejectedValue(new Error("down")) })
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).status).toBe(503)
     expect((await del({ id: listed.clients[0].id }, { cookie: cookies, origin: ORIGIN })).status).toBe(503)
+  })
+
+  describe("connections owned by the Google account", () => {
+    const OTHER_UID = "b".repeat(32)
+    const signIn = (email: string | null) => {
+      userAuth.getSessionUser.mockResolvedValue(email ? { name: "Ana", email, image: null } : null)
+    }
+    const list = async (cookies: string) => (await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).json()) as { clients: Array<{ id: string; google: boolean; thisBrowser: boolean }>; google: { enabled: boolean; signedIn: boolean } }
+    const del = (id: string, cookies: string) => grantsDelete(new Request(`${ORIGIN}/api/mcp/grants`, { method: "DELETE", headers: { "content-type": "application/json", origin: ORIGIN, cookie: cookies }, body: JSON.stringify({ id }) }))
+
+    beforeEach(() => {
+      process.env.SOLANA_SERVER_SECRET = "routes-owner-secret"
+      userAuth.isGoogleConfigured.mockReturnValue(true)
+    })
+
+    it("the consent stores the Google owner when signed in, and the browser owner when not", async () => {
+      const mine = cookieHeader([browserIdCookie(UID)])
+      signIn("Ana@Example.com")
+      await connect(mine)
+      signIn(null)
+      await connect(mine)
+      const grants = await Promise.all((await list(mine)).clients.map(async (client) => JSON.parse(await store.get(`mcp:grant:${client.id}`) as string)))
+      expect(grants).toHaveLength(2)
+      expect(grants.map((grant) => grant.owner)).toEqual(expect.arrayContaining([
+        { kind: "google", tag: ownerTagFor("google:ana@example.com") },
+        { kind: "browser", tag: browserOwner(UID)?.tag },
+      ]))
+      // The wallet and the per-browser spend stay with this browser; no email is stored.
+      expect(grants.every((grant) => grant.uid === UID)).toBe(true)
+      expect(JSON.stringify(grants).toLowerCase()).not.toContain("ana@example.com")
+    })
+
+    it("an MCP hire from a Google-owned grant attests the Google owner, like the chat", async () => {
+      const wallet = await createAgentWallet(UID)
+      rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
+      signIn("ana@example.com")
+      const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()]))
+      signIn(null)
+      const hire = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
+      expect((await hire.json()).result.isError).toBeFalsy()
+      const [, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+      const header = (init.headers as Record<string, string>)[OWNER_HEADER]
+      expect(verifyOwnerAttestation(header, { agentId: "dev", task: "hola", rail: "solana" })).toEqual({ ownerTag: ownerTagFor("google:ana@example.com") })
+    })
+
+    it("a second browser signed into the same account lists and disconnects it; others cannot", async () => {
+      const mine = cookieHeader([browserIdCookie(UID)])
+      const other = cookieHeader([browserIdCookie(OTHER_UID)])
+      signIn("ana@example.com")
+      const { tokens } = await connect(mine)
+      signIn(null)
+      await connect(mine) // only this browser's
+
+      // The other browser, signed in as Ana: only the account's connection, marked as from elsewhere.
+      signIn("ana@example.com")
+      const seen = await list(other)
+      expect(seen.google).toEqual({ enabled: true, signedIn: true })
+      expect(seen.clients.map((client) => [client.google, client.thisBrowser])).toEqual([[true, false]])
+      const id = seen.clients[0].id
+      // A browser with no id yet, signed in, lists the account's connections too.
+      expect((await list("")).clients.map((client) => client.id)).toEqual([id])
+
+      // Signed out, or signed in as someone else, the other browser sees nothing and cannot revoke.
+      signIn(null)
+      expect(await list(other)).toEqual({ ok: true, clients: [], google: { enabled: true, signedIn: false } })
+      expect((await del(id, other)).status).toBe(404)
+      signIn("bob@example.com")
+      expect((await list(other)).clients).toEqual([])
+      expect((await del(id, other)).status).toBe(404)
+      expect((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, tokens.access_token)).status).toBe(200)
+
+      // Ana disconnects it from the other browser: gone for the first browser too.
+      signIn("ana@example.com")
+      expect((await del(id, other)).status).toBe(200)
+      expect((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, tokens.access_token)).status).toBe(401)
+      signIn(null)
+      const left = await list(mine)
+      expect(left.clients.map((client) => [client.google, client.thisBrowser])).toEqual([[false, true]])
+    })
   })
 
   it("approvals are decided only from the owning browser, same-origin", async () => {

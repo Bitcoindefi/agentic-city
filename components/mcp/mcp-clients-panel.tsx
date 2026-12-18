@@ -4,10 +4,31 @@ import { useCallback, useEffect, useState } from "react"
 import { Check, Copy, Plug, Unplug } from "lucide-react"
 
 // "Conectar Claude Code / Cursor" and "Clientes MCP conectados": how to point an MCP client at
-// this server, and the clients this browser approved, each one revocable. On /connect the setup
-// steps are already on the page, so it shows only the list (showSetup false).
+// this server, and the clients this browser approved (plus, when signed in with Google, those the
+// account owns from any browser), each one revocable. On /connect the setup steps are already on
+// the page, so it shows only the list (showSetup false).
 
-type ConnectedClient = { id: string; clientName: string; redirectHost: string; scopes: string[]; capUsdc: string; ownModel?: boolean; createdAt: string; lastRefreshAt: string }
+type ConnectedClient = {
+  id: string
+  clientName: string
+  redirectHost: string
+  scopes: string[]
+  capUsdc: string
+  ownModel?: boolean
+  createdAt: string
+  lastRefreshAt: string
+  /** Owned by the Google account (absent from servers before Google owners existed). */
+  google?: boolean
+  /** Approved from this browser. */
+  thisBrowser?: boolean
+}
+
+type GoogleState = { enabled: boolean; signedIn: boolean }
+
+function ownerLabel(client: ConnectedClient): string {
+  if (!client.google) return "Solo este navegador"
+  return client.thisBrowser === false ? "Tu cuenta de Google · otro dispositivo" : "Tu cuenta de Google"
+}
 
 function CopyLine({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false)
@@ -38,13 +59,15 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   const [clients, setClients] = useState<ConnectedClient[] | null>(null)
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<string | null>(null)
+  const [google, setGoogle] = useState<GoogleState>({ enabled: false, signedIn: false })
 
   const load = useCallback(async () => {
     try {
       const response = await fetch("/api/mcp/grants", { cache: "no-store" })
-      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; clients?: ConnectedClient[] }
+      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; clients?: ConnectedClient[]; google?: GoogleState }
       if (!response.ok || !data.ok) throw new Error(data.error || "No pudimos leer los clientes conectados.")
       setClients(data.clients ?? [])
+      setGoogle({ enabled: Boolean(data.google?.enabled), signedIn: Boolean(data.google?.signedIn) })
       setError("")
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "No pudimos leer los clientes conectados.")
@@ -101,6 +124,7 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
           <li key={client.id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-[#050a12] px-3 py-2">
             <div className="min-w-0 flex-1">
               <p className="truncate text-xs text-slate-100">{client.clientName}</p>
+              <p className={`truncate text-[10px] ${client.google ? "text-cyan-200" : "text-slate-400"}`}>{ownerLabel(client)}</p>
               <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · {client.ownModel ? "responde tu OpenRouter" : "sin tu OpenRouter"} · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
             </div>
             <button type="button" onClick={() => void revoke(client.id)} disabled={busy !== null} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300/30 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-rose-200 disabled:opacity-50">
@@ -109,6 +133,9 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
           </li>
         ))}
       </ul>
+      {google.enabled && !google.signedIn ? (
+        <p className="mt-2 text-[11px] leading-5 text-slate-400">Si entrás con Google antes de aprobar, vas a poder ver y desconectar ese cliente desde cualquier dispositivo.</p>
+      ) : null}
       {error ? <p role="alert" className="mt-2 text-xs text-rose-200">{error}</p> : null}
     </section>
   )

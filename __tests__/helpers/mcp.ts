@@ -3,6 +3,7 @@ import { createAgentWallet, type AgentWalletRecord } from "@/lib/agent-wallet/co
 import { approveAuthorization, checkAuthorizeRequest, exchangeCode, registerClient, type McpClient } from "@/lib/mcp/oauth"
 import type { McpAgent } from "@/lib/mcp/roster"
 import type { KvStore } from "@/lib/security/kv-store"
+import type { AgentOwner } from "@/lib/solana/agent-owner"
 
 export const ORIGIN = "https://agentic-city.test"
 export const REDIRECT = "http://localhost:33418/callback"
@@ -33,7 +34,7 @@ export async function newClient(store: KvStore, name = "Claude Code"): Promise<M
 }
 
 /** Registers a client, approves it for a fresh wallet and exchanges the code for tokens. */
-export async function connectGrant(store: KvStore, options: { uid?: string; capMicro?: number; team?: McpAgent[]; wallet?: AgentWalletRecord; scope?: string; openrouterKey?: string | null; now?: Date } = {}) {
+export async function connectGrant(store: KvStore, options: { uid?: string; capMicro?: number; team?: McpAgent[]; wallet?: AgentWalletRecord; scope?: string; openrouterKey?: string | null; owner?: AgentOwner | null; now?: Date } = {}) {
   const client = await newClient(store)
   const { verifier, challenge } = pkcePair()
   const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge, options.scope ? { scope: options.scope } : {}), ORIGIN)
@@ -47,6 +48,7 @@ export async function connectGrant(store: KvStore, options: { uid?: string; capM
     capMicro: options.capMicro ?? 100_000,
     team: options.team ?? [],
     openrouterKey: options.openrouterKey ?? null,
+    owner: options.owner ?? null,
   }, options.now)
   const tokens = await exchangeCode(store, { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, options.now)
   if (!tokens.ok) throw new Error(tokens.error_description)

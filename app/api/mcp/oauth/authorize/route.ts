@@ -7,6 +7,7 @@ import { readParams } from "@/lib/mcp/http"
 import { approveAuthorization, checkAuthorizeRequest, errorRedirect, successRedirect } from "@/lib/mcp/oauth"
 import { normalizeTeam } from "@/lib/mcp/roster"
 import { getKvStore } from "@/lib/security/kv-store"
+import { browserOwner, resolveAgentOwner, type AgentOwner } from "@/lib/solana/agent-owner"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -21,6 +22,15 @@ function page(message: string, status: number): Response {
     status,
     headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Frame-Options": "DENY" },
   })
+}
+
+/**
+ * The grant's owner, picked like the chat picks it: the Google account when the person is signed
+ * in, else the browser that approves (its id may have been created by this very request).
+ */
+async function consentOwner(req: Request, uid: string): Promise<AgentOwner | null> {
+  const signedIn = await resolveAgentOwner(req).catch(() => null)
+  return signedIn?.kind === "google" ? signedIn : browserOwner(uid)
 }
 
 function redirect(location: string, cookies?: { req: Request; list: Parameters<typeof appendCookies>[2] }): Response {
@@ -74,6 +84,7 @@ export async function POST(req: Request): Promise<Response> {
       capMicro: clampGrantCap(form.cap),
       team: normalizeTeam(team),
       openrouterKey: readOpenRouterConnection(req)?.key ?? null,
+      owner: await consentOwner(req, browser.uid),
     })
     return redirect(successRedirect(request.redirectUri, code, request.state, origin), { req, list: browser.cookies })
   } catch {

@@ -256,6 +256,16 @@ File layout:
 | `app/api/mcp/grants`, `app/api/mcp/approvals` | Connected clients (list, disconnect) and approval decisions, for the browser |
 | `app/mcp/authorize`, `app/mcp/approve`, `components/mcp/*` | Consent page and form, the over-cap approval page, the connected-clients panel |
 
+Grant ownership: at consent the grant stores `owner` (`{ kind: "google" | "browser", tag }`), resolved
+like the chat does (`resolveAgentOwner()`: the Google owner tag when signed in, else the approving
+browser). Only the keyed tag is stored, never an email. `grant.uid` stays the approving browser: the
+agents' wallet and the per-browser daily spend follow it. `grantOwner()` in `lib/mcp/oauth.ts`
+returns the stored owner, or `browserOwner(grant.uid)` for grants approved before the field
+existed; `createMcpDeps()` takes its owner tag from it (owner attestation and 8004 reputation). A
+Google-owned grant is indexed under both `mcp:grantset:browser:<uid>` and
+`mcp:grantset:google:<tag>`; `listGrants()` and `revokeGrant()` take a `GrantViewer`
+(`{ uid, googleTag }`) and allow the approving browser or the grant's Google owner.
+
 The hire path reuses main's modules rather than copies: `resolveTarget()` and `recordHireReceipt()`
 from `lib/orchestration/handoff.ts`, `createBalanceCheckedHire()` from `lib/orchestration/deps.ts`
 (it also attests a hosted-model task, and refuses it unpaid when it cannot be signed),

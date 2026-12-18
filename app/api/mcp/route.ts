@@ -55,7 +55,7 @@ export async function POST(req: Request): Promise<Response> {
 
   const value = auth.value
   try {
-    const server = createAgenticCityMcpServer(createMcpDeps(req.url, value.grant.uid), value)
+    const server = createAgenticCityMcpServer(createMcpDeps(req.url, value.grant), value)
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     await server.connect(transport)
     const response = await transport.handleRequest(req)

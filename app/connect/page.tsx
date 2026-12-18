@@ -142,7 +142,7 @@ export default async function ConnectPage() {
           </p>
           <h3 className="pt-3 font-mono text-xs font-bold uppercase tracking-[0.12em] text-cyan-200">Tus conexiones y la billetera que paga</h3>
           <p className="text-sm leading-6 text-slate-300">
-            Estos son los clientes que aprobaste desde este navegador. Desconectá el que ya no uses: se borra su copia cifrada
+            Estos son los clientes que aprobaste desde este navegador o con tu cuenta de Google. Desconectá el que ya no uses: se borra su copia cifrada
             de la clave de la billetera (y de tu OpenRouter) y sus tokens dejan de andar al instante. Abajo está la billetera de
             tus agentes, la que paga cada contratación: cargala con USDC de devnet si te quedaste sin saldo.
           </p>

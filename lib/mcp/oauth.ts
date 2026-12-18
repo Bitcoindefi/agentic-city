@@ -16,6 +16,7 @@ import {
   type Sealed,
 } from "@/lib/mcp/crypto"
 import type { McpAgent } from "@/lib/mcp/roster"
+import { browserOwner, isOwnerTag, type AgentOwner } from "@/lib/solana/agent-owner"
 import { SOLANA_DEVNET_NETWORK } from "@/lib/solana/payment-constants"
 
 // The OAuth 2.1 authorization server behind the MCP endpoint, on top of the shared KV store:
@@ -49,8 +50,18 @@ export type McpClient = {
 export type Grant = {
   v: 1
   id: string
-  /** The browser id (ac_uid) that approved this client. */
+  /**
+   * The browser id (ac_uid) that approved this client. The agents' wallet and the per-browser
+   * daily spend stay with it, even when a Google account owns the grant (as in the chat).
+   */
   uid: string
+  /**
+   * Who owns the grant, resolved at consent like the chat does: the Google account when the person
+   * was signed in, else the browser. Only the keyed owner tag is kept, never an email. It scopes
+   * owner attestation and 8004 reputation, and a Google owner may list and revoke the grant from
+   * any browser. Grants approved before this field existed have none: see grantOwner().
+   */
+  owner?: AgentOwner
   clientId: string
   clientName: string
   redirectHost: string
@@ -251,6 +262,8 @@ export async function approveAuthorization(
     openrouterKey?: string | null
     /** CAIP-2 network of the agents' wallet (Solana devnet by default). */
     network?: string
+    /** The owner resolved at consent (Google when signed in, else this browser). */
+    owner?: AgentOwner | null
   },
   now: Date = new Date(),
 ): Promise<{ code: string; grant: Grant }> {
@@ -266,10 +279,12 @@ export async function approveAuthorization(
     openrouter = sealGrantSecret(dataKey, keyBytes, grantId, "openrouter")
     keyBytes.fill(0)
   }
+  const owner = validOwner(input.owner)
   const grant: Grant = {
     v: 1,
     id: grantId,
     uid: input.uid,
+    ...(owner ? { owner } : {}),
     clientId: input.client.client_id,
     clientName: input.client.client_name,
     redirectHost: redirectHost(input.request.redirectUri),
@@ -298,6 +313,26 @@ export async function approveAuthorization(
   await writeJson(store, KEY.code(tokenHash(code)), record, TTL.codeSeconds)
   dataKey.fill(0)
   return { code, grant }
+}
+
+function validOwner(value: unknown): AgentOwner | null {
+  if (!value || typeof value !== "object") return null
+  const { kind, tag } = value as Record<string, unknown>
+  return (kind === "google" || kind === "browser") && isOwnerTag(tag) ? { kind, tag } : null
+}
+
+/**
+ * The owner a grant attests and scopes reputation with: the one stored at consent, or for a grant
+ * approved before owners were stored, the browser that approved it. Null without an owner secret.
+ */
+export function grantOwner(grant: Pick<Grant, "uid" | "owner">): AgentOwner | null {
+  return validOwner(grant.owner) ?? browserOwner(grant.uid)
+}
+
+/** The Google owner tag of a grant, or null when only its browser owns it. */
+function googleTagOf(grant: Pick<Grant, "owner">): string | null {
+  const owner = validOwner(grant.owner)
+  return owner?.kind === "google" ? owner.tag : null
 }
 
 export function redirectHost(uri: string): string {
@@ -360,9 +395,10 @@ async function eraseGrant(store: KvStore, grantId: string): Promise<void> {
 // ---------------------------------------------------------------- per-owner grant index
 
 /**
- * Who a grant is listed under. Today every grant is listed under the browser (ac_uid) that
- * approved it. The key carries the owner's kind so that the same grant can also be listed under
- * another kind of owner (a Google account) without the two ever sharing a key.
+ * Who a grant is listed under. Every grant is listed under the browser (ac_uid) that approved it;
+ * a grant owned by a Google account is also listed under that account's owner tag, so it can be
+ * seen and revoked from any browser signed into the account. The key carries the owner's kind, so
+ * the two never share a key.
  */
 export type GrantIndexOwner = { kind: "browser" | "google"; id: string }
 
@@ -376,6 +412,13 @@ export function indexKey(owner: GrantIndexOwner): string {
 }
 
 const browserIndex = (uid: string): GrantIndexOwner => ({ kind: "browser", id: uid })
+const googleIndex = (tag: string): GrantIndexOwner => ({ kind: "google", id: tag })
+
+/** Every index a grant is listed under: its browser and, when it has one, its Google owner. */
+function indexesOf(grant: Pick<Grant, "uid" | "owner">): GrantIndexOwner[] {
+  const google = googleTagOf(grant)
+  return google ? [browserIndex(grant.uid), googleIndex(google)] : [browserIndex(grant.uid)]
+}
 
 /** Outlives the grants it lists (TTL.grantSeconds), refreshed on every add. */
 const INDEX_TTL_SECONDS = TTL.grantSeconds * 3
@@ -436,26 +479,40 @@ async function addToIndex(store: KvStore, owner: GrantIndexOwner, grantId: strin
   }
 }
 
-/** Unlists a grant from its browser's set and legacy index. */
-async function removeFromIndex(store: KvStore, uid: string, grantId: string): Promise<void> {
-  await migrateLegacyIndex(store, uid)
-  await store.srem(indexKey(browserIndex(uid)), grantId)
+/** Unlists a grant from every index it is in (its browser's set and legacy index, its Google owner's set). */
+async function removeFromIndexes(store: KvStore, grant: Grant): Promise<void> {
+  await migrateLegacyIndex(store, grant.uid)
+  for (const owner of indexesOf(grant)) await store.srem(indexKey(owner), grant.id)
+}
+
+/**
+ * Who is looking at the connected clients: this browser's id (null when it has none yet) and,
+ * when the person is signed in with Google, the account's owner tag.
+ */
+export type GrantViewer = { uid: string | null; googleTag?: string | null }
+
+/** A grant may be listed and revoked from the browser that approved it, or by its Google owner. */
+function viewerOwns(grant: Grant, viewer: GrantViewer): boolean {
+  if (viewer.uid && grant.uid === viewer.uid) return true
+  const google = googleTagOf(grant)
+  return Boolean(google && viewer.googleTag && google === viewer.googleTag)
 }
 
 /**
  * Deletes a grant with everything sealed in it (the wallet seed and the OpenRouter key). Tokens of
  * a deleted grant stop working at once, and the revocation sticks: a refresh or code exchange
  * already in flight cannot write the grant back (see writeLiveGrant).
- * With `uid`, only that browser's own grant is revoked. Without it (the server revoking after a
- * reused code or refresh token) the tombstone is written even when the grant is already gone.
+ * With a `viewer`, only a grant that viewer owns is revoked (see viewerOwns). Without one (the
+ * server revoking after a reused code or refresh token) the tombstone is written even when the
+ * grant is already gone.
  */
-export async function revokeGrant(store: KvStore, grantId: string, uid?: string): Promise<boolean> {
+export async function revokeGrant(store: KvStore, grantId: string, viewer?: GrantViewer): Promise<boolean> {
   if (!GRANT_ID.test(grantId)) return false
   const grant = await getGrant(store, grantId)
-  if (uid !== undefined && (!grant || grant.uid !== uid)) return false
+  if (viewer !== undefined && (!grant || !viewerOwns(grant, viewer))) return false
   await eraseGrant(store, grantId)
   if (!grant) return false
-  await removeFromIndex(store, grant.uid, grantId)
+  await removeFromIndexes(store, grant)
   return true
 }
 
@@ -469,16 +526,37 @@ export type GrantSummary = {
   ownModel: boolean
   createdAt: string
   lastRefreshAt: string
+  /** True when a Google account owns it: it can be seen and revoked from any signed-in browser. */
+  google: boolean
+  /** True when this browser approved it (false for a Google-owned grant from another browser). */
+  thisBrowser: boolean
 }
 
-/** The browser's live connections, oldest first (old grants from the legacy index included). */
-export async function listGrants(store: KvStore, uid: string): Promise<GrantSummary[]> {
+/**
+ * The viewer's live connections, oldest first: this browser's (old grants from the legacy index
+ * included) plus, when signed in with Google, the account's from any browser. Deduped.
+ */
+export async function listGrants(store: KvStore, viewer: GrantViewer): Promise<GrantSummary[]> {
+  const ids = new Set<string>()
+  if (viewer.uid) for (const id of await indexedIds(store, browserIndex(viewer.uid))) ids.add(id)
+  if (viewer.googleTag && isOwnerTag(viewer.googleTag)) for (const id of await indexedIds(store, googleIndex(viewer.googleTag))) ids.add(id)
   const live: Grant[] = []
-  for (const id of await indexedIds(store, browserIndex(uid))) {
+  for (const id of ids) {
     const grant = await getGrant(store, id)
-    if (grant?.active && grant.uid === uid) live.push(grant)
+    if (grant?.active && viewerOwns(grant, viewer)) live.push(grant)
   }
-  return live.sort(oldestFirst).map((grant) => ({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, ownModel: Boolean(grant.openrouter), createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt }))
+  return live.sort(oldestFirst).map((grant) => ({
+    id: grant.id,
+    clientName: grant.clientName,
+    redirectHost: grant.redirectHost,
+    scopes: grant.scopes,
+    capMicro: grant.capMicro,
+    ownModel: Boolean(grant.openrouter),
+    createdAt: grant.createdAt,
+    lastRefreshAt: grant.refreshedAt,
+    google: googleTagOf(grant) !== null,
+    thisBrowser: Boolean(viewer.uid) && grant.uid === viewer.uid,
+  }))
 }
 
 // ---------------------------------------------------------------- tokens
@@ -528,7 +606,7 @@ export async function exchangeCode(
     dataKey.fill(0)
     return oauthError("invalid_grant", "This connection was revoked. Connect again.")
   }
-  await addToIndex(store, browserIndex(grant.uid), grant.id)
+  for (const owner of indexesOf(grant)) await addToIndex(store, owner, grant.id)
   // A client that completed an exchange is in real use: its registration now keeps the long TTL.
   const client = await getClient(store, record.clientId)
   if (client) await writeJson(store, KEY.client(client.client_id), client, TTL.clientSeconds)
