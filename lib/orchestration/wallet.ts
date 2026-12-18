@@ -22,6 +22,12 @@ export type HopReceipt = {
 
 export type HireAgent = { id: string; name: string; role: string; connection: ByokModelConnection }
 
+/**
+ * An agent a paid task can be sent to. Without a connection the task runs on the server's hosted
+ * model, which the task route only allows with a valid owner attestation.
+ */
+export type TaskAgent = Omit<HireAgent, "connection"> & { connection?: ByokModelConnection }
+
 export type HopResult =
   | { ok: true; answer: string; receipt: HopReceipt }
   /** `unfunded`: the agents' wallet holds less than the price, so nothing was attempted. */
@@ -53,7 +59,7 @@ export function createOrchestratorFetch(signer: KeyPairSigner, options: { maxAto
 
 /** Where a hire pays: Solana devnet by default, or Arc testnet (see lib/rails). */
 export type HireRail = { id: RailId; caip2: string; asset: string; explorerTx: (tx: string) => string }
-const SOLANA_HIRE_RAIL: HireRail = { id: "solana", caip2: SOLANA_DEVNET_CAIP2, asset: USDC_DEVNET_ADDRESS, explorerTx: explorerTxUrl }
+export const SOLANA_HIRE_RAIL: HireRail = { id: "solana", caip2: SOLANA_DEVNET_CAIP2, asset: USDC_DEVNET_ADDRESS, explorerTx: explorerTxUrl }
 
 function receiptFromBody(value: unknown, rail: HireRail): HopReceipt | null {
   if (!value || typeof value !== "object") return null
@@ -93,23 +99,39 @@ function receiptFromHeader(response: Response, rail: HireRail): HopReceipt | nul
  * Never throws: every failure comes back as a sentence, with the receipt when money did move.
  */
 export async function payAgentTask(
-  input: { baseUrl: string; agent: HireAgent; task: string; timeoutMs?: number; rail?: HireRail },
+  input: {
+    baseUrl: string
+    /**
+     * Without a connection the task runs on the server's hosted model, which the task route only
+     * allows with a valid owner attestation in `headers` (lib/orchestration/owner-attestation.ts).
+     */
+    agent: TaskAgent
+    task: string
+    timeoutMs?: number
+    rail?: HireRail
+    /** Extra request headers, such as the owner attestation. They cannot replace content-type. */
+    headers?: Record<string, string>
+  },
   paidFetch: PaidFetch,
 ): Promise<HopResult> {
   const rail = input.rail ?? SOLANA_HIRE_RAIL
   const query = rail.id === "solana" ? "" : `?network=${rail.id}`
   const url = `${input.baseUrl.replace(/\/+$/, "")}/api/x402/agents/${encodeURIComponent(input.agent.id)}/task${query}`
+  const connection = input.agent.connection
+  const headers: Record<string, string> = { ...input.headers, "content-type": "application/json" }
   let response: Response
   try {
     response = await paidFetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify({
         task: input.task.slice(0, 2000),
         agent: {
           name: input.agent.name,
           role: input.agent.role,
-          connection: { provider: input.agent.connection.provider, model: input.agent.connection.model, apiKey: input.agent.connection.apiKey },
+          ...(connection
+            ? { connection: { provider: connection.provider, model: connection.model, apiKey: connection.apiKey } }
+            : { hosted: true }),
         },
       }),
       signal: AbortSignal.timeout(input.timeoutMs ?? 75_000),

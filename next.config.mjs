@@ -14,7 +14,18 @@ const securityHeaders = [
 const nextConfig = {
   poweredByHeader: false,
   async headers() {
-    return [{ source: '/(.*)', headers: securityHeaders }]
+    return [
+      { source: '/(.*)', headers: securityHeaders },
+      // The MCP consent (/mcp/authorize) and approval (/mcp/approve) pages carry OAuth state and
+      // approval ids in their URLs: no referrer leaves the site from them. "same-origin", not
+      // "no-referrer", which makes their own form POSTs send Origin: null and fail the
+      // same-origin check. Framing is already denied by the site-wide rule above; this rule is
+      // listed after it so its Referrer-Policy wins (tested in __tests__/next-config-headers.test.ts).
+      {
+        source: "/mcp/:path*",
+        headers: [{ key: "Referrer-Policy", value: "same-origin" }],
+      },
+    ]
   },
   async rewrites() {
     return [

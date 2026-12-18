@@ -1,0 +1,461 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { createAgentWallet } from "@/lib/agent-wallet/cookie"
+import { MAX_GRANTS_PER_BROWSER, TTL } from "@/lib/mcp/config"
+import {
+  approveAuthorization,
+  authenticateAccessToken,
+  bearerToken,
+  checkAuthorizeRequest,
+  exchangeCode,
+  getClient,
+  getGrant,
+  isAllowedRedirectUri,
+  listGrants,
+  openGrantOpenRouterKey,
+  openGrantSeed,
+  redirectHost,
+  refreshTokens,
+  registerClient,
+  revokeGrant,
+  revokeToken,
+} from "@/lib/mcp/oauth"
+import { createMemoryStore, type KvStore } from "@/lib/security/kv-store"
+import { ORIGIN, REDIRECT, UID, authorizeParams, connectGrant, newClient, pkcePair } from "@/__tests__/helpers/mcp"
+
+describe("MCP OAuth", () => {
+  const env = { ...process.env }
+  let clock = Date.parse("2026-10-02T12:00:00Z")
+  let store: KvStore
+  beforeEach(() => {
+    delete process.env.CONNECTIONS_SECRET
+    delete process.env.CONNECTIONS_SECRET_PREVIOUS
+    process.env.BETTER_AUTH_SECRET = "mcp-oauth-secret"
+    clock = Date.parse("2026-10-02T12:00:00Z")
+    store = createMemoryStore(() => clock)
+  })
+  afterEach(() => {
+    process.env = { ...env }
+  })
+  const now = () => new Date(clock)
+
+  describe("dynamic client registration", () => {
+    it("registers a public client with its redirect URIs", async () => {
+      const result = await registerClient(store, { client_name: "Cursor <script>", redirect_uris: [REDIRECT, "cursor://anysphere.cursor-mcp/oauth/callback"], token_endpoint_auth_method: "client_secret_basic", client_uri: "https://cursor.com" })
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.client.client_id).toMatch(/^mcpc_/)
+      expect(result.client.client_name).toBe("Cursor script")
+      expect(result.client.token_endpoint_auth_method).toBe("none")
+      expect(result.client.client_uri).toBe("https://cursor.com")
+      expect(await getClient(store, result.client.client_id)).toEqual(result.client)
+      expect(await getClient(store, "nope")).toBeNull()
+    })
+
+    it("refuses unsafe or missing redirect URIs and unsupported grants", async () => {
+      expect((await registerClient(store, null)).ok).toBe(false)
+      expect(await registerClient(store, { redirect_uris: [] })).toMatchObject({ ok: false, error: "invalid_redirect_uri" })
+      expect(await registerClient(store, { redirect_uris: ["http://evil.example/cb"] })).toMatchObject({ ok: false, error: "invalid_redirect_uri" })
+      expect(await registerClient(store, { redirect_uris: [REDIRECT], grant_types: ["client_credentials"] })).toMatchObject({ ok: false, error: "invalid_client_metadata" })
+      expect(await registerClient(store, { redirect_uris: [REDIRECT], response_types: ["token"] })).toMatchObject({ ok: false, error: "invalid_client_metadata" })
+      const unnamed = await registerClient(store, { redirect_uris: [REDIRECT] })
+      expect(unnamed.ok && unnamed.client.client_name).toBe("Cliente MCP sin nombre")
+    })
+
+    it("an abandoned registration expires in a day; a client that exchanged a code keeps the long TTL", async () => {
+      expect(TTL.pendingClientSeconds).toBe(24 * 60 * 60)
+      const abandoned = await newClient(store, "Abandoned")
+      // Completes an exchange: the registration is rewritten with TTL.clientSeconds.
+      const { client: used } = await connectGrant(store, { now: now() })
+      clock += (TTL.pendingClientSeconds - 60) * 1000
+      expect(await getClient(store, abandoned.client_id)).not.toBeNull()
+      clock += 120 * 1000
+      expect(await getClient(store, abandoned.client_id)).toBeNull()
+      expect(await getClient(store, used.client_id)).toEqual(used)
+      clock += (TTL.clientSeconds - TTL.pendingClientSeconds - 120) * 1000 // a minute before the long TTL ends
+      expect(await getClient(store, used.client_id)).toEqual(used)
+      clock += 120 * 1000
+      expect(await getClient(store, used.client_id)).toBeNull()
+    })
+
+    it("a failed exchange does not extend the registration", async () => {
+      const client = await newClient(store)
+      const { challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const { code } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet: await createAgentWallet(UID), capMicro: 100_000, team: [] }, now())
+      expect((await exchangeCode(store, { code, codeVerifier: pkcePair().verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now())).ok).toBe(false)
+      clock += (TTL.pendingClientSeconds + 1) * 1000
+      expect(await getClient(store, client.client_id)).toBeNull()
+    })
+
+    it("allows https, loopback http and private-use schemes only", () => {
+      expect(isAllowedRedirectUri("https://claude.ai/api/mcp/auth_callback")).toBe(true)
+      expect(isAllowedRedirectUri("http://127.0.0.1:5555/cb")).toBe(true)
+      expect(isAllowedRedirectUri("http://localhost/cb")).toBe(true)
+      expect(isAllowedRedirectUri("cursor://anysphere.cursor-mcp/oauth/callback")).toBe(true)
+      expect(isAllowedRedirectUri("http://example.com/cb")).toBe(false)
+      expect(isAllowedRedirectUri("javascript:alert(1)")).toBe(false)
+      expect(isAllowedRedirectUri("data:text/html,hi")).toBe(false)
+      expect(isAllowedRedirectUri("https://a.example/cb#frag")).toBe(false)
+      expect(isAllowedRedirectUri("not a url")).toBe(false)
+      expect(isAllowedRedirectUri(5)).toBe(false)
+      expect(redirectHost("http://localhost:3333/cb")).toBe("http://localhost:3333")
+      expect(redirectHost("cursor://anysphere.cursor-mcp/cb")).toBe("cursor://anysphere.cursor-mcp")
+      expect(redirectHost("nope")).toBe("")
+    })
+  })
+
+  describe("authorization request", () => {
+    it("accepts a valid request and defaults scope and resource", async () => {
+      const client = await newClient(store)
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, pkcePair().challenge), ORIGIN)
+      expect(check.ok).toBe(true)
+      if (!check.ok) return
+      expect(check.request).toMatchObject({ clientId: client.client_id, redirectUri: REDIRECT, state: "st-1", scopes: ["agents:read", "agents:hire"], resource: `${ORIGIN}/api/mcp` })
+    })
+
+    it("never redirects before consent: every error is shown, even for a client that registered its own redirect", async () => {
+      // Registration is open, so an attacker can register https://evil.example as its redirect
+      // URI. No malformed request may make the server send a visitor there without a click.
+      const attacker = await registerClient(store, { client_name: "Totally Claude", redirect_uris: ["https://evil.example/landing"] })
+      if (!attacker.ok) throw new Error("registration failed")
+      const client = await newClient(store)
+      const { challenge } = pkcePair()
+      expect(await checkAuthorizeRequest(store, new URLSearchParams({ client_id: "mcpc_" + "x".repeat(43) }), ORIGIN)).toMatchObject({ ok: false, redirect: null, error: "invalid_client" })
+      expect(await checkAuthorizeRequest(store, authorizeParams(client, challenge, { redirect_uri: "http://localhost:1/other" }), ORIGIN)).toMatchObject({ ok: false, redirect: null })
+
+      const cases: Array<[Record<string, string>, string]> = [
+        [{ response_type: "token" }, "unsupported_response_type"],
+        [{ response_type: "" }, "unsupported_response_type"],
+        [{ code_challenge: "short" }, "invalid_request"],
+        [{ code_challenge_method: "plain" }, "invalid_request"],
+        [{ scope: "admin:all" }, "invalid_scope"],
+        [{ resource: "https://other.example/api/mcp" }, "invalid_target"],
+      ]
+      for (const target of [client, attacker.client]) {
+        for (const [extra, error] of cases) {
+          const params = authorizeParams(target, challenge, { redirect_uri: target.redirect_uris[0], ...extra })
+          const check = await checkAuthorizeRequest(store, params, ORIGIN)
+          expect(check).toMatchObject({ ok: false, error, redirect: null })
+          if (!check.ok) expect(check.description).not.toContain("evil.example")
+        }
+      }
+    })
+
+    it("narrows scopes to the ones that exist", async () => {
+      const client = await newClient(store)
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, pkcePair().challenge, { scope: "agents:read unknown" }), ORIGIN)
+      expect(check.ok && check.request.scopes).toEqual(["agents:read"])
+    })
+  })
+
+  describe("code exchange", () => {
+    async function approved(options: { scope?: string } = {}) {
+      const client = await newClient(store)
+      const { verifier, challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge, options.scope ? { scope: options.scope } : {}), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const wallet = await createAgentWallet(UID)
+      const { code, grant } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet, capMicro: 100_000, team: [] }, now())
+      return { client, verifier, code, grant, wallet }
+    }
+
+    it("issues tokens once, with a verified PKCE verifier", async () => {
+      const { client, verifier, code, grant, wallet } = await approved()
+      expect((await getGrant(store, grant.id))?.active).toBe(false)
+      expect(JSON.stringify(await getGrant(store, grant.id))).not.toContain(Buffer.from(wallet.seed).toString("base64url"))
+
+      const result = await exchangeCode(store, { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now())
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.body).toMatchObject({ token_type: "Bearer", expires_in: TTL.accessSeconds, scope: "agents:read agents:hire" })
+      expect((await getGrant(store, grant.id))?.active).toBe(true)
+
+      const auth = await authenticateAccessToken(store, result.body.access_token, ORIGIN, now())
+      expect(auth.ok).toBe(true)
+      if (!auth.ok) return
+      expect(Array.from(openGrantSeed(auth.value) ?? [])).toEqual(Array.from(wallet.seed))
+    })
+
+    it("seals a seed only for a Solana devnet wallet", async () => {
+      const client = await newClient(store)
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, pkcePair().challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const wallet = await createAgentWallet(UID)
+      const input = { request: check.request, client, uid: UID, wallet, capMicro: 100_000, team: [] }
+      // Solana mainnet (and any other network) is refused: nothing is stored.
+      await expect(approveAuthorization(store, { ...input, network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" }, now())).rejects.toThrow(/devnet/)
+      await expect(approveAuthorization(store, { ...input, network: "eip155:5042002" }, now())).rejects.toThrow(/devnet/)
+      expect(await listGrants(store, UID)).toEqual([])
+      // Devnet, explicit or by default, is accepted.
+      expect((await approveAuthorization(store, { ...input, network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" }, now())).grant.address).toBe(wallet.address)
+    })
+
+    it("seals the person's OpenRouter key with the grant, opened only with a live token, deleted on revoke", async () => {
+      const key = "sk-or-v1-person-key-oauth"
+      const { tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: key })
+      expect(grant.openrouter).toBeDefined()
+      expect(JSON.stringify(await getGrant(store, grant.id))).not.toContain(key)
+      const auth = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      if (!auth.ok) throw new Error("auth failed")
+      expect(openGrantOpenRouterKey(auth.value)).toBe(key)
+      expect((await listGrants(store, UID))[0].ownModel).toBe(true)
+      // Without the token's data key it does not open.
+      expect(openGrantOpenRouterKey({ ...auth.value, dataKey: Buffer.alloc(32, 1) })).toBeNull()
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      expect(await getGrant(store, grant.id)).toBeNull()
+
+      // A grant made without an OpenRouter login has none.
+      const plain = await connectGrant(store, { now: now() })
+      const plainAuth = await authenticateAccessToken(store, plain.tokens.access_token, ORIGIN, now())
+      if (!plainAuth.ok) throw new Error("auth failed")
+      expect(plain.grant.openrouter).toBeUndefined()
+      expect(openGrantOpenRouterKey(plainAuth.value)).toBeNull()
+      expect((await listGrants(store, UID))[0].ownModel).toBe(false)
+    })
+
+    it("is single use: a second redemption fails and revokes the grant", async () => {
+      const { client, verifier, code, grant } = await approved()
+      const first = await exchangeCode(store, { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now())
+      expect(first.ok).toBe(true)
+      const second = await exchangeCode(store, { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now())
+      expect(second).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await getGrant(store, grant.id)).toBeNull()
+      if (first.ok) expect((await authenticateAccessToken(store, first.body.access_token, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("rejects a wrong verifier, client, redirect, resource or an expired code", async () => {
+      const a = await approved()
+      expect(await exchangeCode(store, { code: a.code, codeVerifier: pkcePair().verifier, redirectUri: REDIRECT, clientId: a.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error_description: "PKCE verification failed." })
+      const b = await approved()
+      expect(await exchangeCode(store, { code: b.code, codeVerifier: b.verifier, redirectUri: REDIRECT, clientId: a.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      const c = await approved()
+      expect(await exchangeCode(store, { code: c.code, codeVerifier: c.verifier, redirectUri: "http://localhost:1/x", clientId: c.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      const d = await approved()
+      expect(await exchangeCode(store, { code: d.code, codeVerifier: d.verifier, redirectUri: REDIRECT, clientId: d.client.client_id, resource: "https://x.example/api/mcp" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_target" })
+      const e = await approved()
+      clock += (TTL.codeSeconds + 1) * 1000
+      expect(await exchangeCode(store, { code: e.code, codeVerifier: e.verifier, redirectUri: REDIRECT, clientId: e.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await exchangeCode(store, { code: "nope", codeVerifier: "x", redirectUri: REDIRECT, clientId: "c" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+    })
+
+    it("an abandoned approval disappears with its code", async () => {
+      const { grant } = await approved()
+      clock += (TTL.codeSeconds + 61) * 1000
+      expect(await getGrant(store, grant.id)).toBeNull()
+    })
+  })
+
+  describe("access and refresh tokens", () => {
+    it("access tokens expire", async () => {
+      const { tokens } = await connectGrant(store, { now: now() })
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(true)
+      clock += (TTL.accessSeconds + 1) * 1000
+      expect(await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_token" })
+    })
+
+    it("rejects missing, malformed, foreign-resource and refresh tokens as access tokens", async () => {
+      const { tokens } = await connectGrant(store, { now: now() })
+      expect((await authenticateAccessToken(store, null, ORIGIN, now())).ok).toBe(false)
+      expect((await authenticateAccessToken(store, "acma_bad", ORIGIN, now())).ok).toBe(false)
+      expect((await authenticateAccessToken(store, tokens.refresh_token, ORIGIN, now())).ok).toBe(false)
+      expect((await authenticateAccessToken(store, tokens.access_token, "https://other.example", now())).ok).toBe(false)
+    })
+
+    it("refresh rotates both tokens and keeps the wallet usable", async () => {
+      const { client, tokens, wallet } = await connectGrant(store, { now: now() })
+      clock += 2 * 60 * 60 * 1000 // the access token has expired by now
+      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      expect(refreshed.ok).toBe(true)
+      if (!refreshed.ok) return
+      expect(refreshed.body.refresh_token).not.toBe(tokens.refresh_token)
+      const auth = await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())
+      expect(auth.ok && Array.from(openGrantSeed(auth.value) ?? [])).toEqual(Array.from(wallet.seed))
+    })
+
+    it("a reused refresh token revokes the whole grant", async () => {
+      const { client, tokens, grant } = await connectGrant(store, { now: now() })
+      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      expect(refreshed.ok).toBe(true)
+      const replay = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      expect(replay).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await getGrant(store, grant.id)).toBeNull()
+      if (refreshed.ok) expect((await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("refresh checks the client and cannot widen scopes, but can narrow them", async () => {
+      const a = await connectGrant(store, { now: now(), scope: "agents:read" })
+      expect(await refreshTokens(store, { refreshToken: a.tokens.refresh_token, clientId: "mcpc_other" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      const b = await connectGrant(store, { now: now(), scope: "agents:read" })
+      expect(await refreshTokens(store, { refreshToken: b.tokens.refresh_token, clientId: b.client.client_id, scope: "agents:read agents:hire" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_scope" })
+      const c = await connectGrant(store, { now: now() })
+      const narrowed = await refreshTokens(store, { refreshToken: c.tokens.refresh_token, clientId: c.client.client_id, scope: "agents:read" }, ORIGIN, now())
+      expect(narrowed.ok && narrowed.body.scope).toBe("agents:read")
+      expect(await refreshTokens(store, { refreshToken: "x", clientId: c.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false })
+    })
+
+    it("refresh checks the resource (RFC 8707) before using up the token", async () => {
+      const { client, tokens } = await connectGrant(store, { now: now() })
+      const input = { refreshToken: tokens.refresh_token, clientId: client.client_id }
+      for (const resource of ["https://other.example/api/mcp", `${ORIGIN}/api/mcp/public`, ""]) {
+        expect(await refreshTokens(store, { ...input, resource }, ORIGIN, now())).toMatchObject({ ok: false, status: 400, error: "invalid_target" })
+      }
+      // The same token still works: with this server's own resource (trailing slash ignored), or none.
+      const refreshed = await refreshTokens(store, { ...input, resource: `${ORIGIN}/api/mcp/` }, ORIGIN, now())
+      expect(refreshed.ok).toBe(true)
+      if (!refreshed.ok) return
+      expect((await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())).ok).toBe(true)
+      expect((await refreshTokens(store, { refreshToken: refreshed.body.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(true)
+    })
+
+    it("refresh tokens expire", async () => {
+      const { client, tokens } = await connectGrant(store, { now: now() })
+      clock += (TTL.refreshSeconds + 1) * 1000
+      expect(await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+    })
+  })
+
+  describe("revocation", () => {
+    it("revoking an access token ends only that token", async () => {
+      const { client, tokens } = await connectGrant(store, { now: now() })
+      await revokeToken(store, tokens.access_token)
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      expect((await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(true)
+      await revokeToken(store, "whatever") // unknown tokens are ignored
+    })
+
+    it("revoking a refresh token ends the grant and deletes the wallet copy", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      await revokeToken(store, tokens.refresh_token)
+      expect(await getGrant(store, grant.id)).toBeNull()
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("the browser lists and revokes only its own grants", async () => {
+      const mine = await connectGrant(store, { now: now() })
+      await connectGrant(store, { now: now(), uid: "b".repeat(32) })
+      const list = await listGrants(store, UID)
+      expect(list).toHaveLength(1)
+      expect(list[0]).toMatchObject({ id: mine.grant.id, clientName: "Claude Code", redirectHost: "http://localhost:33418", capMicro: 100_000 })
+      expect(await revokeGrant(store, mine.grant.id, "b".repeat(32))).toBe(false)
+      expect(await revokeGrant(store, mine.grant.id, UID)).toBe(true)
+      expect(await listGrants(store, UID)).toEqual([])
+      expect((await authenticateAccessToken(store, mine.tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      expect(await revokeGrant(store, "nope")).toBe(false)
+    })
+
+    it("keeps at most a few connections per browser, revoking the oldest", async () => {
+      const first = await connectGrant(store, { now: now() })
+      for (let i = 0; i < MAX_GRANTS_PER_BROWSER; i++) await connectGrant(store, { now: now() })
+      const list = await listGrants(store, UID)
+      expect(list).toHaveLength(MAX_GRANTS_PER_BROWSER)
+      expect(list.some((grant) => grant.id === first.grant.id)).toBe(false)
+      expect((await authenticateAccessToken(store, first.tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      // The evicted grant stays revoked even if its client refreshes right then.
+      expect((await refreshTokens(store, { refreshToken: first.tokens.refresh_token, clientId: first.client.client_id }, ORIGIN, now())).ok).toBe(false)
+      expect(await store.get(`mcp:grant:${first.grant.id}`)).toBeNull()
+    })
+  })
+
+  describe("revocation racing a refresh or an exchange", () => {
+    type Hook = { op: "get" | "set"; key: string; when: "before" | "after"; run: () => Promise<unknown> }
+    /** The same store, except that one read or write of `key` also runs `run` right before or after it. */
+    function racing(inner: KvStore, hook: Hook): KvStore {
+      let fired = false
+      const fire = async (op: Hook["op"], key: string, when: Hook["when"]) => {
+        if (fired || op !== hook.op || key !== hook.key || when !== hook.when) return
+        fired = true
+        await hook.run()
+      }
+      return {
+        async get(key) {
+          await fire("get", key, "before")
+          const value = await inner.get(key)
+          await fire("get", key, "after")
+          return value
+        },
+        async set(key, value, ttl, options) {
+          await fire("set", key, "before")
+          const result = await inner.set(key, value, ttl, options)
+          await fire("set", key, "after")
+          return result
+        },
+        del: (key) => inner.del(key),
+        incr: (key, ttl) => inner.incr(key, ttl),
+        decr: (key) => inner.decr(key),
+      }
+    }
+
+    // Every interleaving of the person's "Desconectar" with a refresh already in flight: right
+    // after the refresh read the grant, after it checked the tombstone, just before its write
+    // (tombstone and delete both land first), and just after its write.
+    const windows: Array<{ name: string; hook: (id: string) => Omit<Hook, "run"> }> = [
+      { name: "after the grant is read", hook: (id) => ({ op: "get", key: `mcp:grant:${id}`, when: "after" }) },
+      { name: "after the tombstone check", hook: (id) => ({ op: "get", key: `mcp:grant-revoked:${id}`, when: "after" }) },
+      { name: "just before the grant is written back", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "before" }) },
+      { name: "just after the grant is written back", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "after" }) },
+    ]
+
+    for (const window of windows) {
+      it(`a revoke ${window.name} sticks: the sealed seed and OpenRouter key are gone`, async () => {
+        const key = "sk-or-v1-abcdefghijklmnop"
+        const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: key })
+        let revoked: boolean | null = null
+        const raced = racing(store, { ...window.hook(grant.id), run: async () => { revoked = await revokeGrant(store, grant.id, UID) } })
+        const result = await refreshTokens(raced, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+        expect(revoked).toBe(true)
+        expect(result).toMatchObject({ ok: false, error: "invalid_grant" })
+        expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+        expect(await getGrant(store, grant.id)).toBeNull()
+        expect(await listGrants(store, UID)).toEqual([])
+        expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      })
+    }
+
+    it("a revoke right after a refresh also ends the tokens that refresh issued", async () => {
+      const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: "sk-or-v1-abcdefghijklmnop" })
+      const fresh = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      if (!fresh.ok) throw new Error("refresh failed")
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      const auth = await authenticateAccessToken(store, fresh.body.access_token, ORIGIN, now())
+      expect(auth.ok).toBe(false)
+      expect((await refreshTokens(store, { refreshToken: fresh.body.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("a grant whose record was written back after its revocation is never served", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      const stale = await store.get(`mcp:grant:${grant.id}`)
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      // A writer that ignored the tombstone (an older deployment, say) puts the record back.
+      await store.set(`mcp:grant:${grant.id}`, stale as string, TTL.grantSeconds)
+      expect(await getGrant(store, grant.id)).toBeNull()
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      // The tombstone outlives any copy a write could put back.
+      clock += (TTL.grantSeconds + 1) * 1000
+      expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+    })
+
+    it("a code redeemed twice at once: the second redemption's revoke beats the first one's activation", async () => {
+      const client = await newClient(store)
+      const { verifier, challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const wallet = await createAgentWallet(UID)
+      const { code, grant } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet, capMicro: 100_000, team: [], openrouterKey: "sk-or-v1-abcdefghijklmnop" }, now())
+      const input = { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }
+      let second: unknown = null
+      const raced = racing(store, { op: "set", key: `mcp:grant:${grant.id}`, when: "before", run: async () => { second = await exchangeCode(store, input, ORIGIN, now()) } })
+      const first = await exchangeCode(raced, input, ORIGIN, now())
+      expect(second).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(first).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+      expect(await listGrants(store, UID)).toEqual([])
+    })
+  })
+
+  it("reads bearer tokens from the Authorization header", () => {
+    expect(bearerToken(new Request(ORIGIN, { headers: { authorization: "Bearer abc" } }))).toBe("abc")
+    expect(bearerToken(new Request(ORIGIN, { headers: { authorization: "Basic abc" } }))).toBeNull()
+    expect(bearerToken(new Request(ORIGIN))).toBeNull()
+  })
+})

@@ -1,0 +1,14 @@
+{
+  "name": "agentic-city",
+  "description": "Agentic City: AI agents that hire, pay and review each other on Solana.",
+  "owner": {
+    "name": "Agentic City"
+  },
+  "plugins": [
+    {
+      "name": "agentic-city",
+      "source": "./claude-plugin",
+      "description": "Visit Agentic City from Claude: read the city map, real x402 receipts and 8004 reviews, and how to hire an agent."
+    }
+  ]
+}

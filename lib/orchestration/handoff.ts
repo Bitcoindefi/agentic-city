@@ -81,7 +81,12 @@ export function composeTask(envelope: HandoffEnvelope): string {
   return parts.join("\n\n")
 }
 
-export function resolveTarget(roster: RosterAgent[], wanted: string, fromId: string): { ok: true; agent: RosterAgent } | { ok: false; refusal: string } {
+/**
+ * Finds the agent to hire by id (exact, case-insensitive) or by name. A name two agents share is
+ * refused rather than guessed. `fromId` is the hirer, which cannot hire itself; null when the
+ * hirer is not on the roster (an MCP client).
+ */
+export function resolveTarget<A extends { id: string; name: string }>(roster: A[], wanted: string, fromId: string | null): { ok: true; agent: A } | { ok: false; refusal: string } {
   const name = wanted.trim()
   const lowered = name.toLowerCase()
   // An id is exact and a name is not, so an id wins outright.
@@ -92,7 +97,7 @@ export function resolveTarget(roster: RosterAgent[], wanted: string, fromId: str
   }
   const found = byId ?? byName[0]
   if (!found) return { ok: false, refusal: `There is no agent called "${name.slice(0, 60)}" on this team.` }
-  if (found.id === fromId) return { ok: false, refusal: "An agent cannot hire itself. Do the work, or ask the person." }
+  if (fromId !== null && found.id === fromId) return { ok: false, refusal: "An agent cannot hire itself. Do the work, or ask the person." }
   return { ok: true, agent: found }
 }
 
@@ -107,7 +112,35 @@ function unfundedRefusal(agentName: string, balance: string | null, price: strin
     `Then answer with what you can do yourself; do not answer on ${agentName}'s behalf.`
 }
 
-const HIRING_OFF = "Hiring is switched off on this server (agents' wallets need BETTER_AUTH_SECRET to be set). Do the work yourself, or tell the person."
+/**
+ * The public receipt of one paid hire (best-effort, never throws): who hired whom and the
+ * payment, never the task. The chat's handoffs and the MCP hire door both write it, so every hire
+ * shows in the receipts explorer and in the city's browse view=receipts.
+ */
+export async function recordHireReceipt(input: {
+  receipt: HopReceipt
+  hired: { id: string; name: string }
+  hirer: { id: string; name: string }
+  priceMicro: number
+  /** The paying wallet, when the receipt does not name it. */
+  payer?: string | null
+  network?: HandoffNetwork
+}): Promise<boolean> {
+  return recordReceipt({
+    type: "hire",
+    tx: input.receipt.transaction,
+    amount: input.receipt.amount || String(input.priceMicro),
+    asset: input.receipt.asset,
+    agentId: input.hired.id,
+    agentName: input.hired.name,
+    counterpartId: input.hirer.id,
+    counterpartName: input.hirer.name,
+    payer: input.receipt.payer ?? input.payer ?? null,
+    ...(input.network ? { network: input.network.receiptNetwork } : {}),
+  })
+}
+
+const HIRING_OFF ="Hiring is switched off on this server (agents' wallets need BETTER_AUTH_SECRET to be set). Do the work yourself, or tell the person."
 
 /**
  * Pays and runs one hire whose budget is already reserved; emits the receipt and the answer.
@@ -140,18 +173,13 @@ async function payAndRun(deps: HandoffDeps, run: RunState, from: Hirer, agent: R
   // run.spentMicro already holds this hire: it was reserved before the first await.
   run.receipts.push(result.receipt)
   deps.emit({ type: "handoff", turnId: from.turnId, fromName: from.name, toName: agent.name, task: envelope.task.slice(0, 300), amount, receipt: result.receipt })
-  // Public receipts log (best-effort, never throws): who hired whom and the payment, never the task.
-  await recordReceipt({
-    type: "hire",
-    tx: result.receipt.transaction,
-    amount: result.receipt.amount || String(deps.priceMicro),
-    asset: result.receipt.asset,
-    agentId: agent.id,
-    agentName: agent.name,
-    counterpartId: from.id,
-    counterpartName: from.name,
-    payer: result.receipt.payer ?? deps.wallet?.address ?? null,
-    ...(deps.network ? { network: deps.network.receiptNetwork } : {}),
+  await recordHireReceipt({
+    receipt: result.receipt,
+    hired: agent,
+    hirer: from,
+    priceMicro: deps.priceMicro,
+    payer: deps.wallet?.address ?? null,
+    network: deps.network,
   })
 
   if (!result.ok) {

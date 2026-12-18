@@ -92,7 +92,20 @@ describe("OpenRouter OAuth", () => {
     expect(safeReturnTo("/\\evil.com", ORIGIN)).toBe("/")
     expect(safeReturnTo("/\t/evil.com", ORIGIN)).toBe("/")
     expect(safeReturnTo("/\n/evil.com", ORIGIN)).toBe("/")
-    expect(safeReturnTo("/" + "a".repeat(400), ORIGIN)).toBe("/")
+    expect(safeReturnTo("/" + "a".repeat(2000), ORIGIN)).toBe("/")
+    // The MCP consent page, with its OAuth parameters, comes back intact after the OpenRouter login.
+    const consent = `/mcp/authorize?${new URLSearchParams({
+      response_type: "code",
+      client_id: `mcpc_${"A".repeat(43)}`,
+      redirect_uri: "http://localhost:33418/callback",
+      code_challenge: "B".repeat(43),
+      code_challenge_method: "S256",
+      state: "C".repeat(43),
+      scope: "agents:read agents:hire",
+      resource: "https://agentic-city.test/api/mcp",
+    }).toString()}`
+    expect(consent.length).toBeGreaterThan(300)
+    expect(safeReturnTo(consent, ORIGIN)).toBe(consent)
     expect(safeReturnTo(null, ORIGIN)).toBe("/")
     expect(safeReturnTo("/x", "not a url")).toBe("/")
   })

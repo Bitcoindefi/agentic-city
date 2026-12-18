@@ -6,6 +6,7 @@ import type { District, MoltbotAgent } from "@/lib/types"
 import { PassportPanel } from "@/components/admin/passport-panel"
 import { ConnectionsPanel } from "@/components/admin/connections-panel"
 import { buildVercelDeployUrl } from "@/lib/vercel-deploy-url"
+import { CONNECTIONS_STORAGE_KEY } from "@/lib/connections/storage-key"
 
 type AdminTab = "connections" | "overview" | "queue" | "passport" | "private-deploy" | "receipts" | "cloud-agents"
 
@@ -717,7 +718,7 @@ function CloudAgentsTab() {
   useEffect(() => {
     const loadConnections = () => {
       try {
-        const saved = JSON.parse(window.localStorage.getItem("agentic-city:connections:v1") || "{}") as { providers?: AdminModelConnection[] }
+        const saved = JSON.parse(window.localStorage.getItem(CONNECTIONS_STORAGE_KEY) || "{}") as { providers?: AdminModelConnection[] }
         const models = Array.isArray(saved.providers) ? saved.providers : []
         setModelConnections(models)
         setSelectedConnectionId((current) => current || models[0]?.id || "")

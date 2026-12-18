@@ -19,6 +19,16 @@ function previousSecret(env: Record<string, string | undefined> = process.env): 
   return env.CONNECTIONS_SECRET_PREVIOUS?.trim() || null
 }
 
+/**
+ * The server secrets, current first, then the previous one while a rotation is under way. Every
+ * server-side key in the app derives from this list: sealed cookies, the MCP grant envelopes and
+ * the owner attestation of paid tasks (lib/orchestration/owner-attestation.ts).
+ */
+export function serverSecrets(env: Record<string, string | undefined> = process.env): string[] {
+  const list = [currentSecret(env), previousSecret(env)]
+  return list.filter((value, index): value is string => Boolean(value) && list.indexOf(value) === index)
+}
+
 export function isSealingConfigured(): boolean {
   return Boolean(currentSecret())
 }

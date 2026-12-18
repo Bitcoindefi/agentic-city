@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { Bot, BrainCircuit, ExternalLink, Loader2, Send, UsersRound } from "lucide-react"
 import type { ChatMessage } from "@/lib/types"
 import { friendlyProviderError } from "@/lib/ai/friendly-error"
+import { CONNECTIONS_STORAGE_KEY } from "@/lib/connections/storage-key"
 import { createEventParser, looksLikeSignature, receiptLabel, shortSignature, type ChatStreamEvent } from "@/lib/orchestration/events"
 import {
   TRANSCRIPT_COLORS,
@@ -25,7 +26,6 @@ import { streamRunner } from "@/lib/runner/client"
 import type { RunnerPairing } from "@/lib/runner/pairing"
 import { createRunnerEventMapper, isRunnerTarget, runnerRequestFor, runnerTargetOptions, usableRunnerAgents } from "@/lib/runner/events"
 
-const CONNECTIONS_STORAGE_KEY = "agentic-city:connections:v1"
 const CHAT_STORAGE_KEY = "agentic-city:agent-chat:v1"
 const CONNECTIONS_UPDATED_EVENT = "agentic-city:connections-updated"
 

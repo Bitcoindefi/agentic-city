@@ -5,8 +5,8 @@ import { Activity, Check, CircleAlert, PlugZap, Plus, Save, Server, ShieldCheck,
 import { AccountConnections, useAccount } from "@/components/account/account-connections"
 import { RunnerCard } from "@/components/runner/runner-card"
 import { friendlyProviderError } from "@/lib/ai/friendly-error"
+import { CONNECTIONS_STORAGE_KEY } from "@/lib/connections/storage-key"
 
-const STORAGE_KEY = "agentic-city:connections:v1"
 const UPDATED_EVENT = "agentic-city:connections-updated"
 
 const providers = [
@@ -39,7 +39,7 @@ const emptyConnections: SavedConnections = { providers: [], connectors: [], team
 
 function readConnections(): SavedConnections {
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") as Partial<SavedConnections>
+    const parsed = JSON.parse(localStorage.getItem(CONNECTIONS_STORAGE_KEY) || "{}") as Partial<SavedConnections>
     return {
       providers: Array.isArray(parsed.providers) ? parsed.providers : [],
       connectors: Array.isArray(parsed.connectors) ? parsed.connectors : [],
@@ -51,7 +51,7 @@ function readConnections(): SavedConnections {
 }
 
 function writeConnections(value: SavedConnections) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
+  localStorage.setItem(CONNECTIONS_STORAGE_KEY, JSON.stringify(value))
   window.dispatchEvent(new Event(UPDATED_EVENT))
 }
 

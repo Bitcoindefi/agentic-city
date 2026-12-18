@@ -8,6 +8,9 @@ vi.mock("@/lib/solana/x402", async (importOriginal) => ({ ...(await importOrigin
 vi.mock("@/lib/rails/arc/x402", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/rails/arc/x402")>()), requireArcPayment }))
 
 import { POST } from "@/app/api/x402/agents/[id]/task/route"
+import { OWNER_HEADER, signOwnerAttestation } from "@/lib/orchestration/owner-attestation"
+import { browserIdCookie } from "@/lib/identity/browser-id"
+import { browserOwner } from "@/lib/solana/agent-owner"
 import { ARC_RECEIPTS_KEY, RECEIPTS_KEY, createMemoryReceiptBackend, readReceiptLog, setReceiptBackendForTests } from "@/lib/receipts/log"
 import { createMemoryStore, getKvStore, setKvStoreForTests } from "@/lib/security/kv-store"
 
@@ -71,5 +74,61 @@ describe("POST /api/x402/agents/[id]/task?network=arc", () => {
     const res = await post({ task: "hola", agent })
     expect(res.status).toBe(409)
     expect(generate).not.toHaveBeenCalled()
+  })
+
+  it("refuses a hosted (MCP) task on Arc with 400 before charging, attested or not: hosted mode pays on Solana only", async () => {
+    process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
+    process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
+    process.env.MCP_AGENT_API_KEY = "mcp-key-12345678"
+    for (const rail of ["arc", "solana"] as const) {
+      const header = signOwnerAttestation({ agentId: "researcher", task: "hola", ownerTag: null, rail })
+      const res = await POST(new Request("https://agentic-city.test/api/x402/agents/researcher/task?network=arc", {
+        method: "POST",
+        headers: { "content-type": "application/json", [OWNER_HEADER]: header },
+        body: JSON.stringify({ task: "hola", agent: { name: "Investigadora", role: "Research", hosted: true } }),
+      }), { params: Promise.resolve({ id: "researcher" }) })
+      expect(res.status).toBe(400)
+    }
+    expect((await post({ task: "hola", agent: { hosted: true } })).status).toBe(400)
+    expect(requireArcPayment).not.toHaveBeenCalled()
+    expect(requirePayment).not.toHaveBeenCalled()
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  describe("owner attestation on Arc", () => {
+    const OWNER = "0123456789abcdef0123"
+    const UID = "d".repeat(32)
+    beforeEach(() => {
+      process.env.NEXT_PUBLIC_ENABLE_ARC = "true"
+      delete process.env.CONNECTIONS_SECRET
+      delete process.env.CONNECTIONS_SECRET_PREVIOUS
+      process.env.BETTER_AUTH_SECRET = "owner-attestation-arc-secret"
+      process.env.SOLANA_SERVER_SECRET = "owner-tag-test-secret"
+      setKvStoreForTests(createMemoryStore())
+    })
+    afterEach(() => setKvStoreForTests(null))
+
+    function attested(header: string, cookie?: string) {
+      const headers: Record<string, string> = { "content-type": "application/json", [OWNER_HEADER]: header }
+      if (cookie) headers.cookie = cookie
+      return POST(new Request("https://agentic-city.test/api/x402/agents/agent-1/task?network=arc", { method: "POST", headers, body: JSON.stringify({ task: "hola", agent }) }), { params: Promise.resolve({ id: "agent-1" }) })
+    }
+
+    it("binds an Arc payment to the attested owner", async () => {
+      const header = signOwnerAttestation({ agentId: "agent-1", task: "hola", ownerTag: OWNER, rail: "arc" })
+      expect((await attested(header)).status).toBe(200)
+      expect(await getKvStore().get(`ac:arc:x402:paid:${TX}`)).toBe(`${OWNER}/agent-1`)
+    })
+
+    it("an attestation signed for Solana or another task falls back to the cookie owner on Arc", async () => {
+      const cookie = browserIdCookie(UID)
+      const header = `${cookie.name}=${encodeURIComponent(cookie.value)}`
+      const tag = browserOwner(UID)?.tag as string
+      expect((await attested(signOwnerAttestation({ agentId: "agent-1", task: "hola", ownerTag: OWNER, rail: "solana" }), header)).status).toBe(200)
+      expect(await getKvStore().get(`ac:arc:x402:paid:${TX}`)).toBe(`${tag}/agent-1`)
+      setKvStoreForTests(createMemoryStore())
+      expect((await attested(signOwnerAttestation({ agentId: "agent-1", task: "otra", ownerTag: OWNER, rail: "arc" }), header)).status).toBe(200)
+      expect(await getKvStore().get(`ac:arc:x402:paid:${TX}`)).toBe(`${tag}/agent-1`)
+    })
   })
 })

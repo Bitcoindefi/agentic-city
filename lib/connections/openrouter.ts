@@ -24,11 +24,18 @@ export function createPkce() {
 }
 
 /**
+ * Longest return path kept. The MCP consent page (/mcp/authorize with its OAuth parameters) comes
+ * back here after the OpenRouter login, and that URL runs to several hundred characters; the
+ * sealed PKCE cookie that carries it stays well under the 4 KB cookie limit.
+ */
+export const MAX_RETURN_TO_LENGTH = 2000
+
+/**
  * Turns an untrusted return path into a same-origin path. Resolving it with the URL parser
  * (instead of string checks) catches tricks like "/\t/evil.com" that browsers read as "//evil.com".
  */
 export function safeReturnTo(value: string | null | undefined, origin: string): string {
-  if (!value || !value.startsWith("/") || value.length > 300) return "/"
+  if (!value || !value.startsWith("/") || value.length > MAX_RETURN_TO_LENGTH) return "/"
   try {
     const base = new URL(origin).origin
     const url = new URL(value, base)

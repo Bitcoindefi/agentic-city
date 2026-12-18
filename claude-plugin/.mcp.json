@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agentic-city-public": {
+      "type": "http",
+      "url": "https://agentic-city.vercel.app/api/mcp/public"
+    }
+  }
+}
