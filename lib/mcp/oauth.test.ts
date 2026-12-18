@@ -400,23 +400,34 @@ describe("MCP OAuth", () => {
       expect((await store.smembers(setKey)).sort()).toEqual(listed)
     })
 
-    it("still lists, and migrates, grants indexed by the old JSON array", async () => {
+    const legacyIds = async () => JSON.parse((await store.get(legacyKey)) ?? "null") as string[] | null
+
+    it("still lists grants indexed by the old JSON array, and never deletes it (a rollback reads only that)", async () => {
       const a = await connectGrant(store, { now: now() })
       const b = await connectGrant(store, { now: now() })
       const c = await connectGrant(store, { now: now() })
-      // a and b only in the legacy array, c in the set, b in both after a partial migration.
+      // a and b only in the legacy array, c in the set, b in both.
       await toLegacy([a.grant.id, b.grant.id, "not-a-grant-id"])
       await store.sadd(setKey, b.grant.id, 60)
       const listed = await listGrants(store, { uid: UID })
       expect(listed.map((grant) => grant.id).sort()).toEqual([a.grant.id, b.grant.id, c.grant.id].sort())
-      expect(await store.get(legacyKey)).toBeNull()
-      expect((await store.smembers(setKey)).sort()).toEqual([a.grant.id, b.grant.id, c.grant.id].sort())
-      // Old grants keep working after the migration.
+      // Listing leaves the legacy array as it was.
+      expect(await legacyIds()).toEqual([a.grant.id, b.grant.id, "not-a-grant-id"])
+      // Old grants keep working, and are revocable.
       expect((await authenticateAccessToken(store, a.tokens.access_token, ORIGIN, now())).ok).toBe(true)
-      // A corrupt legacy value lists nothing extra and is cleared.
+      expect(await revokeGrant(store, a.grant.id, { uid: UID })).toBe(true)
+      expect((await authenticateAccessToken(store, a.tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      // A corrupt legacy value lists nothing extra.
       await store.set(legacyKey, "{nope", 60)
-      expect(await listGrants(store, { uid: UID })).toHaveLength(3)
-      expect(await store.get(legacyKey)).toBeNull()
+      expect(await listGrants(store, { uid: UID })).toHaveLength(2)
+    })
+
+    it("mirrors new grants into the legacy array, so a rollback to 54eb3b7 lists and revokes them", async () => {
+      const a = await connectGrant(store, { now: now() })
+      const b = await connectGrant(store, { now: now() })
+      expect(await legacyIds()).toEqual([a.grant.id, b.grant.id])
+      expect(await revokeGrant(store, a.grant.id, { uid: UID })).toBe(true)
+      expect(await legacyIds()).toEqual([b.grant.id])
     })
 
     it("revoking takes the grant out of both the set and the legacy array", async () => {
@@ -426,8 +437,9 @@ describe("MCP OAuth", () => {
       await toLegacy([old.grant.id, kept.grant.id])
       expect(await revokeGrant(store, old.grant.id, { uid: UID })).toBe(true)
       expect(await revokeGrant(store, fresh.grant.id, { uid: UID })).toBe(true)
-      expect(await store.get(legacyKey)).toBeNull()
-      expect(await store.smembers(setKey)).toEqual([kept.grant.id])
+      expect(await legacyIds()).toEqual([kept.grant.id])
+      // kept is listed only through the legacy array, which this build no longer moves into the set.
+      expect(await store.smembers(setKey)).toEqual([])
       expect((await listGrants(store, { uid: UID })).map((grant) => grant.id)).toEqual([kept.grant.id])
       expect((await authenticateAccessToken(store, old.tokens.access_token, ORIGIN, now())).ok).toBe(false)
     })
@@ -450,7 +462,33 @@ describe("MCP OAuth", () => {
       expect(await store.get(`mcp:grant:${others[0].grant.id}`)).toBeNull()
       expect(await store.get(`mcp:grant-revoked:${others[0].grant.id}`)).toBe("1")
       expect(await store.smembers(setKey)).not.toContain(others[0].grant.id)
+      // The legacy mirror drops the evicted grant and lists the new one.
+      const legacy = await legacyIds()
+      expect(legacy).not.toContain(others[0].grant.id)
+      expect(legacy).toContain(latecomer.grant.id)
+      expect(legacy?.length).toBeLessThanOrEqual(MAX_GRANTS_PER_BROWSER)
+    })
+
+    it("a grant kept alive by refreshes never outlives its index entry", async () => {
+      const ana = { kind: "google" as const, tag: "a1".repeat(10) }
+      process.env.SOLANA_SERVER_SECRET = "mcp-oauth-owner-secret"
+      const { client, grant, tokens } = await connectGrant(store, { now: now(), owner: ana })
+      let refreshToken = tokens.refresh_token
+      let accessToken = tokens.access_token
+      // Refreshed every 20 days until day 100: past the 90 days the index lived from the add.
+      for (let day = 20; day <= 100; day += 20) {
+        clock += 20 * 24 * 60 * 60 * 1000
+        const next = await refreshTokens(store, { refreshToken, clientId: client.client_id }, ORIGIN, now())
+        if (!next.ok) throw new Error(`refresh failed on day ${day}`)
+        refreshToken = next.body.refresh_token
+        accessToken = next.body.access_token
+      }
+      expect((await authenticateAccessToken(store, accessToken, ORIGIN, now())).ok).toBe(true)
+      // The legacy mirror expired on its own; the sets were refreshed with the grant.
       expect(await store.get(legacyKey)).toBeNull()
+      expect((await listGrants(store, { uid: UID })).map((item) => item.id)).toEqual([grant.id])
+      expect((await listGrants(store, { uid: null, googleTag: ana.tag })).map((item) => item.id)).toEqual([grant.id])
+      expect(await revokeGrant(store, grant.id, { uid: UID })).toBe(true)
     })
 
     it("drops ids whose grant is gone before evicting a live one", async () => {
@@ -569,10 +607,22 @@ describe("MCP OAuth", () => {
       expect(await revokeGrant(store, local.grant.id, { uid: UID, googleTag: BOB })).toBe(true)
     })
 
+    it("labels a grant as the viewer's account only when it is that account's", async () => {
+      const owned = await connectGrant(store, { now: now(), owner: anaOwner })
+      const label = async (viewer: { uid: string | null; googleTag?: string | null }) =>
+        (await listGrants(store, viewer)).map((grant) => [grant.id, grant.google, grant.otherAccount, grant.thisBrowser])
+      expect(await label({ uid: UID, googleTag: ANA })).toEqual([[owned.grant.id, true, false, true]])
+      // Same browser, signed out or signed into another account: listed, but not as "your account".
+      expect(await label({ uid: UID })).toEqual([[owned.grant.id, false, true, true]])
+      expect(await label({ uid: UID, googleTag: BOB })).toEqual([[owned.grant.id, false, true, true]])
+      const local = await connectGrant(store, { now: now(), owner: browserOwner(UID) })
+      expect((await label({ uid: UID, googleTag: BOB })).find(([id]) => id === local.grant.id)).toEqual([local.grant.id, false, false, true])
+    })
+
     it("old grants without an owner keep being listed and revocable by their browser", async () => {
       const old = await connectGrant(store, { now: now() })
       expect(old.grant.owner).toBeUndefined()
-      expect((await listGrants(store, { uid: UID, googleTag: ANA })).map((grant) => [grant.id, grant.google])).toEqual([[old.grant.id, false]])
+      expect((await listGrants(store, { uid: UID, googleTag: ANA })).map((grant) => [grant.id, grant.google, grant.otherAccount])).toEqual([[old.grant.id, false, false]])
       expect(await revokeGrant(store, old.grant.id, { uid: OTHER_UID, googleTag: ANA })).toBe(false)
       expect(await revokeGrant(store, old.grant.id, { uid: UID, googleTag: ANA })).toBe(true)
     })
@@ -760,6 +810,50 @@ describe("MCP OAuth", () => {
         expect(await listGrants(store, { uid: UID })).toEqual([])
       })
     }
+
+    // A refresh in flight while a request on the old access token moves a handed key into the grant:
+    // the absorb lands after the refresh read the grant, after it read the pending record, or just
+    // before it writes the grant back. Whichever write lands last, the key is never lost.
+    const refreshWindows: Array<{ name: string; hook: (id: string) => Omit<Hook, "run"> }> = [
+      { name: "after the refresh read the grant", hook: (id) => ({ op: "get", key: `mcp:grant:${id}`, when: "after" }) },
+      { name: "after the refresh read the pending key", hook: (id) => ({ op: "get", key: `mcp:grant-or-pending:${id}`, when: "after" }) },
+      { name: "just before the refresh writes the grant", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "before" }) },
+    ]
+
+    for (const window of refreshWindows) {
+      for (const first of [null, "sk-or-v1-first-login-key"]) {
+        it(`an absorb ${window.name} keeps the handed key${first ? " (replacing an older one)" : ""}`, async () => {
+          const handed = "sk-or-v1-handed-later-key"
+          const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: first })
+          expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, handed, now())).toBe(true)
+          let absorbed: string | null = null
+          const raced = racing(store, {
+            ...window.hook(grant.id),
+            run: async () => {
+              const auth = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+              absorbed = auth.ok ? openGrantOpenRouterKey(auth.value) : null
+            },
+          })
+          const refreshed = await refreshTokens(raced, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+          if (!refreshed.ok) throw new Error("refresh failed")
+          expect(absorbed).toBe(handed)
+          expect(await store.get(`mcp:grant-or-pending:${grant.id}`)).toBeNull()
+          const auth = await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())
+          expect(auth.ok && openGrantOpenRouterKey(auth.value)).toBe(handed)
+          expect((await listGrants(store, { uid: UID }))[0]).toMatchObject({ ownModel: true, pendingOwnModel: false })
+        })
+      }
+    }
+
+    it("a refresh takes a key waiting for the grant, so the client's next token already has it", async () => {
+      const { client, tokens, grant } = await connectGrant(store, { now: now() })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, "sk-or-v1-handed-later-key", now())).toBe(true)
+      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      if (!refreshed.ok) throw new Error("refresh failed")
+      expect(await store.get(`mcp:grant-or-pending:${grant.id}`)).toBeNull()
+      const auth = await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())
+      expect(auth.ok && openGrantOpenRouterKey(auth.value)).toBe("sk-or-v1-handed-later-key")
+    })
 
     it("a pending key written as the grant is revoked is deleted again", async () => {
       const { grant } = await connectGrant(store, { now: now() })

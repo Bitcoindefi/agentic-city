@@ -144,7 +144,8 @@ export default async function ConnectPage() {
           <p className="text-sm leading-6 text-slate-300">
             Estos son los clientes que aprobaste desde este navegador o con tu cuenta de Google. Desconectá el que ya no uses: se borra su copia cifrada
             de la clave de la billetera (y de tu OpenRouter) y sus tokens dejan de andar al instante. Abajo está la billetera de
-            tus agentes, la que paga cada contratación: cargala con USDC de devnet si te quedaste sin saldo.
+            tus agentes en este navegador: paga lo que contratan los clientes que aprobaste desde acá. Cargala con USDC de
+            devnet si te quedaste sin saldo. Un cliente que aprobaste en otro dispositivo paga con la billetera de ese navegador.
           </p>
           <ConnectedClients />
         </Step>

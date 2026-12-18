@@ -274,8 +274,8 @@ Redis keys of a grant (production may hold data from every version, so all of th
 | --- | --- | --- |
 | `mcp:grant:<id>` | JSON string | The grant. Every write of an existing grant goes through `writeLiveGrant()` |
 | `mcp:grant-revoked:<id>` | string | Tombstone, written before the grant is deleted (`eraseGrant()`); outlives any grant write, so a revocation sticks |
-| `mcp:grantset:browser:<uid>`, `mcp:grantset:google:<tag>` | Redis set | Per-owner index (SADD is atomic, so concurrent exchanges never drop an id) |
-| `mcp:grants:<uid>` | JSON array | Legacy index from 54eb3b7. Read, moved into the browser's set and deleted (`migrateLegacyIndex()`); never written. Do not SADD to it: WRONGTYPE |
+| `mcp:grantset:browser:<uid>`, `mcp:grantset:google:<tag>` | Redis set | Per-owner index (SADD is atomic, so concurrent exchanges never drop an id). Every token refresh SADDs the grant again (`relistGrant()`), so a set outlives every grant it lists |
+| `mcp:grants:<uid>` | JSON array | Legacy index, the only one 54eb3b7 reads. Never deleted: read together with the browser's set, and kept as a mirror (`updateLegacyIndex()`: new grants appended, revoked and evicted ones removed) so a rollback to 54eb3b7 still lists and revokes every grant. Drop the mirror once no rollback target reads it. Do not SADD to it: WRONGTYPE |
 | `mcp:grant-or-pending:<id>` | JSON string | An OpenRouter key handed over from `/connect`, waiting for the client's next request (7 days TTL) |
 
 OpenRouter after consent: the data key that seals `grant.openrouter` opens only with a raw token,
@@ -286,8 +286,12 @@ secret with the grant id as domain separation, AAD `pending:openrouter:<id>`): t
 protection as the sealed cookie it came from. `authenticateAccessToken()` absorbs it with the
 token's data key: seals it into `grant.openrouter` (replacing an older key), writes the grant via
 `writeLiveGrant()` (a revoked grant never comes back) and deletes the pending record. A failure to
-absorb never fails the request. `eraseGrant()` deletes the pending record too, and a pending write
-that lands after a tombstone deletes itself. `listGrants()` exposes `pendingOwnModel`; the panel
+absorb never fails the request. `refreshTokens()` takes the pending key too: it reads the pending
+record first and the grant second, right before its write, so a refresh that overlaps an absorb never
+writes back a grant without the key. `eraseGrant()` deletes the pending record too, and a pending write
+that lands after a tombstone deletes itself. `listGrants()` exposes `pendingOwnModel`, and `google`
+(the viewer's own Google account owns it) apart from `otherAccount` (a Google account that is not the
+viewer's: signed out, or another account on a shared browser); the panel
 (`components/mcp/mcp-clients-panel.tsx`) shows "Usar mi OpenRouter" / "Cambiar OpenRouter" when
 `GET /api/mcp/grants` reports `openrouterConnected`.
 

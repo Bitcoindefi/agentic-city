@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { Check, Copy, KeyRound, Plug, Unplug } from "lucide-react"
+import { Check, Copy, KeyRound, LogIn, Plug, Unplug } from "lucide-react"
 
 // "Conectar Claude Code / Cursor" and "Clientes MCP conectados": how to point an MCP client at
 // this server, and the clients this browser approved (plus, when signed in with Google, those the
@@ -21,13 +21,18 @@ type ConnectedClient = {
   pendingOwnModel?: boolean
   createdAt: string
   lastRefreshAt: string
-  /** Owned by the Google account (absent from servers before Google owners existed). */
+  /** Owned by the viewer's Google account (absent from servers before Google owners existed). */
   google?: boolean
+  /** Owned by a Google account that is not the viewer's (signed out, or another account). */
+  otherAccount?: boolean
   /** Approved from this browser. */
   thisBrowser?: boolean
 }
 
 type GoogleState = { enabled: boolean; signedIn: boolean }
+
+/** The action running on one client's row, so only the pressed button shows it. */
+type Busy = { id: string; action: "revoke" | "openrouter" } | null
 
 /** The OpenRouter login, coming back to the connected clients on /connect. */
 const OPENROUTER_LOGIN_HREF = `/api/connections/openrouter/start?returnTo=${encodeURIComponent("/connect#contratar")}`
@@ -37,9 +42,17 @@ function modelLabel(client: ConnectedClient): string {
   return client.ownModel ? "responde tu OpenRouter" : "sin tu OpenRouter"
 }
 
-function ownerLabel(client: ConnectedClient): string {
+/** Who owns a connected client, as the viewer sees it (signedIn: the viewer is signed into Google). */
+export function ownerLabel(client: Pick<ConnectedClient, "google" | "otherAccount" | "thisBrowser">, signedIn: boolean): string {
+  if (client.otherAccount) return signedIn ? "Otra cuenta de Google · aprobado en este navegador" : "Cuenta de Google · aprobado en este navegador"
   if (!client.google) return "Solo este navegador"
   return client.thisBrowser === false ? "Tu cuenta de Google · otro dispositivo" : "Tu cuenta de Google"
+}
+
+/** Where the person signs in with Google and comes back to this same spot. */
+async function signInWithGoogle(): Promise<void> {
+  const { authClient } = await import("@/lib/auth/user-auth-client")
+  await authClient.signIn.social({ provider: "google", callbackURL: `${window.location.pathname}${window.location.search}${window.location.hash}` })
 }
 
 function CopyLine({ label, value }: { label: string; value: string }) {
@@ -70,7 +83,8 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   const [origin, setOrigin] = useState("https://agentic-city.vercel.app")
   const [clients, setClients] = useState<ConnectedClient[] | null>(null)
   const [error, setError] = useState("")
-  const [busy, setBusy] = useState<string | null>(null)
+  const [busy, setBusy] = useState<Busy>(null)
+  const [signingIn, setSigningIn] = useState(false)
   const [google, setGoogle] = useState<GoogleState>({ enabled: false, signedIn: false })
   const [openrouterConnected, setOpenrouterConnected] = useState(false)
 
@@ -94,7 +108,7 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   }, [load])
 
   const revoke = async (id: string) => {
-    setBusy(id)
+    setBusy({ id, action: "revoke" })
     try {
       const response = await fetch("/api/mcp/grants", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) })
       const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string }
@@ -108,7 +122,7 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   }
 
   const handOpenRouter = async (id: string) => {
-    setBusy(id)
+    setBusy({ id, action: "openrouter" })
     try {
       const response = await fetch(`/api/mcp/grants/${encodeURIComponent(id)}/openrouter`, { method: "POST" })
       const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string }
@@ -121,7 +135,19 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
     }
   }
 
-  const url = `${origin}/api/mcp`
+  const signIn = async () => {
+    setSigningIn(true)
+    try {
+      await signInWithGoogle()
+    } catch {
+      setError("No se pudo iniciar sesión con Google.")
+      setSigningIn(false)
+    }
+  }
+
+  const isBusy = (id: string, action: NonNullable<Busy>["action"]) => busy?.id === id && busy.action === action
+
+  const url =`${origin}/api/mcp`
   const cursor = JSON.stringify({ mcpServers: { "agentic-city": { url } } }, null, 2)
 
   return (
@@ -153,18 +179,21 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
             <div className="flex items-center gap-2">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-xs text-slate-100">{client.clientName}</p>
-                <p className={`truncate text-[10px] ${client.google ? "text-cyan-200" : "text-slate-400"}`}>{ownerLabel(client)}</p>
+                <p className={`truncate text-[10px] ${client.google ? "text-cyan-200" : "text-slate-400"}`}>{ownerLabel(client, google.signedIn)}</p>
                 <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · {modelLabel(client)} · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
               </div>
               <button type="button" onClick={() => void revoke(client.id)} disabled={busy !== null} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300/30 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-rose-200 disabled:opacity-50">
-                <Unplug className="h-3 w-3" />{busy === client.id ? "…" : "Desconectar"}
+                <Unplug className="h-3 w-3" />{isBusy(client.id, "revoke") ? "…" : "Desconectar"}
               </button>
             </div>
+            {client.thisBrowser === false ? (
+              <p className="mt-1.5 text-[11px] leading-5 text-slate-400">Paga con la billetera del navegador donde lo aprobaste, no con la de este.</p>
+            ) : null}
             {client.pendingOwnModel ? (
               <p className="mt-1.5 text-[11px] leading-5 text-emerald-200">Se aplica la próxima vez que el cliente se conecte.</p>
             ) : openrouterConnected ? (
               <button type="button" onClick={() => void handOpenRouter(client.id)} disabled={busy !== null} className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-cyan-300/30 px-2.5 py-1 text-[10px] uppercase tracking-wider text-cyan-100 disabled:opacity-50">
-                <KeyRound className="h-3 w-3" />{client.ownModel ? "Cambiar OpenRouter" : "Usar mi OpenRouter"}
+                <KeyRound className="h-3 w-3" />{isBusy(client.id, "openrouter") ? "…" : client.ownModel ? "Cambiar OpenRouter" : "Usar mi OpenRouter"}
               </button>
             ) : client.ownModel ? null : (
               <a href={OPENROUTER_LOGIN_HREF} className="mt-1.5 inline-flex text-[11px] text-cyan-300 underline-offset-2 hover:underline">Conectá OpenRouter para que responda con tu cuenta</a>
@@ -173,7 +202,12 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
         ))}
       </ul>
       {google.enabled && !google.signedIn ? (
-        <p className="mt-2 text-[11px] leading-5 text-slate-400">Si entrás con Google antes de aprobar, vas a poder ver y desconectar ese cliente desde cualquier dispositivo.</p>
+        <div className="mt-2 space-y-1.5">
+          <p className="text-[11px] leading-5 text-slate-400">Entrá con Google antes de aprobar y vas a poder ver y desconectar los clientes que apruebes desde cualquier dispositivo.</p>
+          <button type="button" onClick={() => void signIn()} disabled={signingIn} className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-300/30 px-2.5 py-1 text-[10px] uppercase tracking-wider text-cyan-100 disabled:opacity-50">
+            <LogIn className="h-3 w-3" />{signingIn ? "Abriendo Google…" : "Entrar con Google"}
+          </button>
+        </div>
       ) : null}
       {error ? <p role="alert" className="mt-2 text-xs text-rose-200">{error}</p> : null}
     </section>

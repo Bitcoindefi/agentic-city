@@ -7,6 +7,7 @@ import { pageRequest } from "@/lib/mcp/page-request"
 import { DEFAULT_OPENROUTER_MODEL } from "@/lib/mcp/roster"
 import { microToUsdc, readCaps, usdcToMicro } from "@/lib/orchestration/budget"
 import { getKvStore } from "@/lib/security/kv-store"
+import { resolveAgentOwner } from "@/lib/solana/agent-owner"
 import { AGENT_TASK_PRICE } from "@/lib/solana/payment-constants"
 
 export const dynamic = "force-dynamic"
@@ -56,6 +57,8 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
   const ownModel = Boolean(readOpenRouterConnection(req))
   const hostedModel = !ownModel && hostedModelOffered()
   const loginFailed = raw.openrouter === "error"
+  // Who will own the connection, resolved exactly as the approval does (POST /api/mcp/oauth/authorize).
+  const googleOwner = (await resolveAgentOwner(req).catch(() => null))?.kind === "google"
   // The OpenRouter login comes back to this same consent page (same request, same PKCE challenge).
   const back = new URLSearchParams(params)
   back.delete("openrouter")
@@ -69,6 +72,12 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
       <ul className="mt-2 space-y-1.5 text-sm text-slate-300">
         {request.scopes.map((scope) => <li key={scope}>· {SCOPE_LABELS[scope]}</li>)}
       </ul>
+      <h2 className="mt-5 text-[10px] uppercase tracking-[.2em] text-slate-400">Dónde queda</h2>
+      <p className="mt-2 text-sm leading-6 text-slate-300">
+        {googleOwner
+          ? "Queda en tu cuenta de Google: la ves y la desconectás desde /connect en cualquier dispositivo donde entres con esa cuenta."
+          : "Queda solo en este navegador: la ves y la desconectás desde /connect, acá."}
+      </p>
       <h2 className="mt-5 text-[10px] uppercase tracking-[.2em] text-slate-400">Quién responde</h2>
       {ownModel ? (
         <p className="mt-2 text-sm leading-6 text-slate-300">
