@@ -64,7 +64,7 @@ describe("Agentic City MCP tools", () => {
     const client = await connect()
     const { tools } = await client.listTools()
     const names = tools.map((tool) => tool.name)
-    expect(names.slice(0, 4)).toEqual(["list_agents", "get_agent_reputation", "hire_agent", "wallet_status"])
+    expect(names.slice(0, 4)).toEqual(["my_team", "get_agent_reputation", "hire_agent", "wallet_status"])
     expect(names.slice(4)).toEqual([...PUBLIC_TOOL_NAMES])
     expect(tools.filter((tool) => (PUBLIC_TOOL_NAMES as readonly string[]).includes(tool.name)).every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true)
     expect(client.getInstructions()).toContain("x402")
@@ -80,9 +80,9 @@ describe("Agentic City MCP tools", () => {
     expect(JSON.parse(browse.content[0].text)).toMatchObject({ total: 0, receipts: [] })
   })
 
-  it("list_agents returns the default roster when no team was shared", async () => {
+  it("my_team returns the default roster when no team was shared", async () => {
     const client = await connect()
-    const result = await call(client, "list_agents")
+    const result = await call(client, "my_team")
     const data = JSON.parse(result.content[0].text)
     expect(data.agents.map((agent: { id: string }) => agent.id)).toEqual(["researcher", "analyst", "writer"])
     expect(data.pricePerHireUsdc).toBe("0.01")
@@ -122,15 +122,36 @@ describe("Agentic City MCP tools", () => {
     expect(JSON.parse(result.content[0].text)).toMatchObject({ agentId: "researcher", name: "Investigadora", registered: true, reputation: { averageScore: 90 } })
     expect(deps.reputation).toHaveBeenCalledWith("researcher", null)
 
-    vi.mocked(deps.reputation).mockResolvedValueOnce({ agentId: "x", asset: "A", registered: false, explorerUrl: "e", reputation: null })
-    expect(JSON.parse((await call(client, "get_agent_reputation", { agentId: "x" })).content[0].text).note).toContain("Not registered")
+    vi.mocked(deps.reputation).mockResolvedValueOnce({ agentId: "writer", asset: "A", registered: false, explorerUrl: "e", reputation: null })
+    expect(JSON.parse((await call(client, "get_agent_reputation", { agentId: "writer" })).content[0].text).note).toContain("Not registered")
+  })
 
+  it("get_agent_reputation only accepts ids on the grant's roster", async () => {
+    const client = await connect()
+    vi.mocked(deps.reputation).mockClear()
+    const outside = await call(client, "get_agent_reputation", { agentId: "someone-elses-agent" })
+    expect(outside.isError).toBe(true)
+    expect(outside.content[0].text).toContain("researcher, analyst, writer")
+    // A display name is not an id here.
+    expect((await call(client, "get_agent_reputation", { agentId: "Investigadora" })).isError).toBe(true)
+    expect(deps.reputation).not.toHaveBeenCalled()
+  })
+
+  it("get_agent_reputation tells registry errors apart by IdentityError, not by message text", async () => {
+    const client = await connect()
     vi.mocked(deps.reputation).mockRejectedValueOnce(new IdentityError("Agent identity is not configured on this server.", 503))
-    expect((await call(client, "get_agent_reputation", { agentId: "x" })).content[0].text).toContain("not configured")
-    vi.mocked(deps.reputation).mockRejectedValueOnce(new Error("rpc 500"))
-    const failed = await call(client, "get_agent_reputation", { agentId: "x" })
+    const off = await call(client, "get_agent_reputation", { agentId: "writer" })
+    expect(off.isError).toBe(true)
+    expect(off.content[0].text).toBe("The 8004 registry is not configured on this server.")
+
+    vi.mocked(deps.reputation).mockRejectedValueOnce(new IdentityError("The registry did not return a transaction.", 502))
+    expect((await call(client, "get_agent_reputation", { agentId: "writer" })).content[0].text).toContain("refused the request: The registry did not return a transaction.")
+
+    // A plain error that merely mentions "not configured" is not taken for the registry being off.
+    vi.mocked(deps.reputation).mockRejectedValueOnce(new Error("upstream not configured: SOLANA_SERVER_SECRET leaked in a message"))
+    const failed = await call(client, "get_agent_reputation", { agentId: "writer" })
     expect(failed.isError).toBe(true)
-    expect(failed.content[0].text).toContain("could not be read")
+    expect(failed.content[0].text).toBe("The 8004 registry could not be read just now. Try again in a moment.")
   })
 
   it("wallet_status shows balance, spend and caps", async () => {
@@ -141,7 +162,7 @@ describe("Agentic City MCP tools", () => {
 
   it("a read-only connection can look but not hire", async () => {
     const client = await connect("agents:read")
-    expect((await call(client, "list_agents")).isError).toBeFalsy()
+    expect((await call(client, "my_team")).isError).toBeFalsy()
     const hire = await call(client, "hire_agent", { agentId: "writer", task: "x" })
     expect(hire.isError).toBe(true)
     expect(hire.content[0].text).toContain("agents:hire")
@@ -151,6 +172,6 @@ describe("Agentic City MCP tools", () => {
     const client = await connect("agents:hire")
     expect((await call(client, "wallet_status")).isError).toBe(true)
     expect((await call(client, "get_agent_reputation", { agentId: "writer" })).isError).toBe(true)
-    expect((await call(client, "list_agents")).isError).toBeFalsy()
+    expect((await call(client, "my_team")).isError).toBeFalsy()
   })
 })

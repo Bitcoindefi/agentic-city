@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { decideApproval, getApproval } from "@/lib/mcp/approvals"
 import { HIRES_PER_GRANT_PER_MINUTE } from "@/lib/mcp/config"
 import { newDataKey } from "@/lib/mcp/crypto"
-import { grantLedger, grantSigner, hireOverMcp, HOSTED_LEDGER, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
+import { grantLedger, grantSigner, hireOverMcp, HOSTED_LEDGER, MCP_HIRER, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
 import { authenticateAccessToken, openGrantOpenRouterKey, type AuthenticatedGrant } from "@/lib/mcp/oauth"
-import { DEFAULT_OPENROUTER_MODEL } from "@/lib/mcp/roster"
+import { DEFAULT_OPENROUTER_MODEL, type McpAgent } from "@/lib/mcp/roster"
 import { LEDGER_STEP_MICRO, spentToday } from "@/lib/orchestration/budget"
 import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
 import type { PaidFetch } from "@/lib/orchestration/wallet"
+import { createMemoryReceiptBackend, readReceiptLog, setReceiptBackendForTests, type ReceiptLogBackend } from "@/lib/receipts/log"
 import { createMemoryStore, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
 import { ORIGIN, UID, connectGrant } from "@/__tests__/helpers/mcp"
@@ -27,13 +28,13 @@ describe("hiring over MCP", () => {
   let deps: McpHireDeps
 
   /** `model`: "own" (the person's OpenRouter sealed in the grant), "hosted" (only the city's model), "both" or "none". */
-  async function setup(options: { capMicro?: number; balance?: bigint | null; perDayMicro?: number; hardDayMicro?: number; scope?: string; model?: "own" | "hosted" | "both" | "none" } = {}) {
+  async function setup(options: { capMicro?: number; balance?: bigint | null; perDayMicro?: number; hardDayMicro?: number; scope?: string; model?: "own" | "hosted" | "both" | "none"; team?: McpAgent[] } = {}) {
     store = createMemoryStore()
     const model = options.model ?? "own"
     const { tokens, wallet } = await connectGrant(store, {
       capMicro: options.capMicro ?? 20_000,
       scope: options.scope,
-      team: [{ id: "researcher", name: "Investigadora", role: "Research", model: "anthropic/claude-sonnet-4" }, { id: "writer", name: "Redactor", role: "Write" }],
+      team: options.team ?? [{ id: "researcher", name: "Investigadora", role: "Research", model: "anthropic/claude-sonnet-4" }, { id: "writer", name: "Redactor", role: "Write" }],
       openrouterKey: model === "own" || model === "both" ? PERSON_KEY : null,
     })
     const result = await authenticateAccessToken(store, tokens.access_token, ORIGIN)
@@ -55,13 +56,63 @@ describe("hiring over MCP", () => {
     return wallet
   }
 
+  let receipts: ReceiptLogBackend
+
   beforeEach(() => {
     delete process.env.CONNECTIONS_SECRET
     process.env.BETTER_AUTH_SECRET = "mcp-hire-secret"
+    receipts = createMemoryReceiptBackend()
+    setReceiptBackendForTests(receipts)
   })
   afterEach(() => {
     process.env = { ...env }
+    setReceiptBackendForTests(null)
     vi.restoreAllMocks()
+  })
+
+  it("leaves a public hire receipt like a chat handoff: the hired agent, the MCP client as hirer, never the task", async () => {
+    const wallet = await setup()
+    expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "Mis planes secretos" })).ok).toBe(true)
+    const [record] = await readReceiptLog(receipts)
+    expect(record).toMatchObject({
+      type: "hire",
+      tx: TX,
+      network: "solana:devnet",
+      amount: "10000",
+      asset: "USDC",
+      agentId: "researcher",
+      agentName: "Investigadora",
+      counterpartId: MCP_HIRER.id,
+      counterpartName: "MCP client",
+    })
+    // At most a short payer address: never the grant, the client or the full wallet address.
+    expect(record.payer).toBeNull() // this fake receipt's payer is not an address
+    const text = JSON.stringify(record)
+    expect(text).not.toContain("secretos")
+    expect(text).not.toContain(auth.grant.id)
+    expect(text).not.toContain(auth.grant.clientName)
+    expect(text).not.toContain(wallet.address)
+  })
+
+  it("records the receipt when the payment went through but the agent failed, and none when nothing was paid", async () => {
+    const wallet = await setup()
+    paidFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "facilitator down" }), { status: 402 }))
+    expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(false)
+    expect(await readReceiptLog(receipts)).toEqual([])
+
+    paidFetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, error: "model failed", receipt: { transaction: TX } }), { status: 502 }))
+    expect(await hireOverMcp(deps, auth, { agentId: "writer", task: "dos" })).toMatchObject({ ok: false, receipt: { transaction: TX } })
+    const [record] = await readReceiptLog(receipts)
+    // No payer in the receipt: the grant's wallet, shortened, stands in (as in the chat).
+    expect(record).toMatchObject({ type: "hire", agentId: "writer", counterpartId: "mcp-client", payer: `${wallet.address.slice(0, 4)}…${wallet.address.slice(-4)}` })
+  })
+
+  it("refuses a name two agents share instead of taking the first, and an id still works", async () => {
+    await setup({ team: [{ id: "ana-1", name: "Ana", role: "Research" }, { id: "ana-2", name: "ana", role: "Write" }] })
+    expect(await hireOverMcp(deps, auth, { agentId: "Ana", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("More than one agent is called") })
+    expect(paidFetch).not.toHaveBeenCalled()
+    expect(await spentToday(store, UID)).toBe(0)
+    expect(await hireOverMcp(deps, auth, { agentId: "ANA-2", task: "uno" })).toMatchObject({ ok: true, agent: { id: "ana-2" } })
   })
 
   it("pays the agent's x402 task on Solana from the grant's wallet, answering with the person's OpenRouter", async () => {

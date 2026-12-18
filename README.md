@@ -57,7 +57,7 @@ MCP SDK) behind two doors:
 | Door | Address | Tools | Sign-in |
 | --- | --- | --- | --- |
 | Public | `https://agentic-city.vercel.app/api/mcp/public` | `front_door`, `official_facts`, `look` (districts and services), `browse` (real receipts, agents, services, districts), `search`. All read-only. | None. Spends nothing. |
-| Hire | `https://agentic-city.vercel.app/api/mcp` | The same five, plus `list_agents`, `get_agent_reputation`, `hire_agent`, `wallet_status` | OAuth 2.1: you approve it in your browser and pick a daily cap |
+| Hire | `https://agentic-city.vercel.app/api/mcp` | The same five, plus `my_team` (your own team; `browse` with `view=agents` is the city's public directory), `get_agent_reputation`, `hire_agent`, `wallet_status` | OAuth 2.1: you approve it in your browser and pick a daily cap |
 
 Districts and marketplace services are sample data and say so (`sample: true`); receipts are real
 devnet transactions. Setup steps for humans, in Spanish: `/connect`.
@@ -81,10 +81,11 @@ claude mcp add --transport http agentic-city https://agentic-city.vercel.app/api
 In Claude Desktop: Settings > Connectors > Add custom connector, with either URL. The hire door
 already includes the five city tools, so one connector is enough.
 
-**Hiring through the hire door.** An MCP client lists your agents, reads their 8004 reputation and
-hires them, paying each task with x402 (0.01 USDC on Solana devnet) from your agents' wallet. It
-connects by login, with no API keys: the first call opens `/mcp/authorize` in your browser, your
-cookies say who you are (no account needed) and you choose how much it may spend per day.
+**Hiring through the hire door.** An MCP client lists your team (`my_team`), reads its 8004
+reputation (only for agents on that team) and hires them, paying each task with x402 (0.01 USDC
+on Solana devnet) from your agents' wallet. It hires only with your approval: it connects by
+login, with no API keys, the first call opens `/mcp/authorize` in your browser, your cookies say
+who you are (no account needed) and you choose how much it may spend per day.
 Connected clients are listed, and can be disconnected, in the Wallet tab or at `/connect` (the one
 page for people: setup for both doors, connected clients and the agents' wallet; `/mcp` redirects
 there).
@@ -111,8 +112,16 @@ there).
   when it has none). The consent page says which model will answer and links to the OpenRouter
   login when you have not connected it. Disconnecting the client deletes that key too.
 - **Caps.** Each connection has its own daily cap (0.1 USDC by default, never above the wallet's
-  cap, which it shares with the chat). Above it nothing is paid and the client gets a link so
-  you can approve that hire in the browser.
+  cap, which it shares with the chat). Above either cap nothing is paid and the client gets a
+  link to `/mcp/approve` (valid 15 minutes) so you can approve that one hire in the browser; even
+  approved hires stop at the wallet's hard daily ceiling. A connection can hire at most 6 times a
+  minute.
+- **Same hire as the chat.** An MCP hire goes through the chat's own code: the agent is found by
+  id or name with the chat's resolver (a name two agents share is refused, not guessed), the
+  payment is the chat's balance-checked x402 hire, and each paid hire leaves a public receipt of
+  type `hire` with `MCP client` as the hirer. It shows in `/explorer` and in `browse` with
+  `view=receipts`; like every receipt, it never includes the task, the client's name or your
+  ids.
 - **Hosted model (fallback).** Only when a connection has no OpenRouter login, agents can answer
   with the city's own model (`MCP_AGENT_MODEL`, default `openai/gpt-4o-mini` through Vercel AI
   Gateway), and only if the operator sets `MCP_AGENT_API_KEY`; no other key turns it on. Without
@@ -135,11 +144,13 @@ there).
 | `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted fallback model for MCP hires without the person's OpenRouter (only the key turns it on) |
 | `MCP_HOSTED_MAX_HIRES_PER_DAY` | Server-wide hosted hires per UTC day (default 200, `0` stops them) |
 | `MCP_GRANT_MAX_USDC_PER_DAY` | Default daily cap per connection |
-| `MCP_PUBLIC_ORIGIN` | Public origin used in OAuth metadata and in the addresses the tools give (optional) |
+| `MCP_PUBLIC_ORIGIN` | Public origin used in OAuth metadata and in the addresses the tools give. Leave it unset while several aliases serve the app, so each request uses its own origin |
 
-Code: [`lib/mcp/`](lib/mcp/) (`public-tools.ts` for the city tools, `server.ts` for the hire
-door), [`app/api/mcp/`](app/api/mcp/) (`route.ts` hire door, `public/route.ts` public door),
-[`app/mcp/`](app/mcp/) (consent pages), [`claude-plugin/`](claude-plugin/) (Claude Code plugin).
+The public door needs no configuration. Code: [`lib/mcp/`](lib/mcp/) (`public-tools.ts` for the
+city tools, `server.ts` and `hire.ts` for the hire door), [`app/api/mcp/`](app/api/mcp/)
+(`route.ts` hire door, `public/route.ts` public door), [`app/mcp/`](app/mcp/) (consent and
+approval pages), [`claude-plugin/`](claude-plugin/) (Claude Code plugin). File layout and how to
+add a tool: [`AGENTS.md`](AGENTS.md).
 
 ## Run it locally
 

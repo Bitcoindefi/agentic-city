@@ -22,6 +22,12 @@ export type HopReceipt = {
 
 export type HireAgent = { id: string; name: string; role: string; connection: ByokModelConnection }
 
+/**
+ * An agent a paid task can be sent to. Without a connection the task runs on the server's hosted
+ * model, which the task route only allows with a valid owner attestation.
+ */
+export type TaskAgent = Omit<HireAgent, "connection"> & { connection?: ByokModelConnection }
+
 export type HopResult =
   | { ok: true; answer: string; receipt: HopReceipt }
   /** `unfunded`: the agents' wallet holds less than the price, so nothing was attempted. */
@@ -99,7 +105,7 @@ export async function payAgentTask(
      * Without a connection the task runs on the server's hosted model, which the task route only
      * allows with a valid owner attestation in `headers` (lib/orchestration/owner-attestation.ts).
      */
-    agent: Omit<HireAgent, "connection"> & { connection?: ByokModelConnection }
+    agent: TaskAgent
     task: string
     timeoutMs?: number
     rail?: HireRail

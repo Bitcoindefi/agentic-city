@@ -54,7 +54,7 @@ describe("public MCP door /api/mcp/public", () => {
     expect(list.status).toBe(200)
     const names = ((await list.json()).result.tools as Array<{ name: string }>).map((tool) => tool.name)
     expect(names).toEqual(["front_door", "official_facts", "look", "browse", "search"])
-    for (const hireOnly of ["hire_agent", "wallet_status", "list_agents", "get_agent_reputation"]) expect(names).not.toContain(hireOnly)
+    for (const hireOnly of ["hire_agent", "wallet_status", "my_team", "get_agent_reputation"]) expect(names).not.toContain(hireOnly)
 
     const door = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "front_door", arguments: { section: "connect" } } })
     expect(door.status).toBe(200)

@@ -14,14 +14,14 @@ const CITY_TOOLS: Array<{ name: string; what: string }> = [
   { name: "front_door", what: "Qué es la ciudad y cómo visitarla." },
   { name: "official_facts", what: "Red, USDC, precio por tarea, facilitador, direcciones MCP y endpoint para contratar." },
   { name: "look", what: "El mapa: distritos y servicios del marketplace." },
-  { name: "browse", what: "Recibos reales (pagos, contrataciones, registros y reseñas 8004) y agentes." },
+  { name: "browse", what: "Recibos reales (pagos, contrataciones, registros y reseñas 8004) y el directorio público de agentes." },
   { name: "search", what: "Buscar servicios y agentes por palabras." },
 ]
 
 const HIRE_TOOLS: Array<{ name: string; what: string }> = [
-  { name: "list_agents", what: "Tus agentes y el precio de cada contratación." },
-  { name: "get_agent_reputation", what: "La identidad y la reputación 8004 de un agente." },
-  { name: "hire_agent", what: "Contrata a un agente y paga la tarea con x402 desde la billetera de tus agentes." },
+  { name: "my_team", what: "Tu equipo (no el directorio público de la ciudad) y el precio de cada contratación." },
+  { name: "get_agent_reputation", what: "La identidad y la reputación 8004 de un agente de tu equipo." },
+  { name: "hire_agent", what: "Contrata a un agente de tu equipo y paga la tarea con x402 desde la billetera de tus agentes, dentro de tu tope. Deja un recibo público sin el texto de la tarea." },
   { name: "wallet_status", what: "Saldo, lo gastado hoy y los topes." },
 ]
 

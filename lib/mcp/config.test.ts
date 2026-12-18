@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { authorizationServerMetadata, clampGrantCap, CONNECT_HIRE_SECTION_PATH, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
 import { errorRedirect, successRedirect } from "@/lib/mcp/oauth"
-import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, findAgent, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
+import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
+import { resolveTarget } from "@/lib/orchestration/handoff"
 
 describe("MCP config", () => {
   it("defaults the client cap to 0.1 USDC/day, never above the browser cap", () => {
@@ -76,13 +77,21 @@ describe("MCP roster", () => {
     expect(normalizeTeam(Array.from({ length: 9 }, (_, i) => ({ id: `a${i}`, name: `A${i}` })))).toHaveLength(5)
   })
 
-  it("falls back to the default roster and finds agents by id or name", () => {
+  it("falls back to the default roster and finds agents by id or name with the chat's resolveTarget", () => {
     expect(rosterFor([])).toBe(DEFAULT_ROSTER)
     expect(rosterFor(null)).toBe(DEFAULT_ROSTER)
-    expect(findAgent(DEFAULT_ROSTER, "ANALYST")?.id).toBe("analyst")
-    expect(findAgent(DEFAULT_ROSTER, "redactor")?.id).toBe("writer")
-    expect(findAgent(DEFAULT_ROSTER, " ")).toBeNull()
-    expect(findAgent(DEFAULT_ROSTER, "ghost")).toBeNull()
+    const find = (wanted: string) => {
+      const resolved = resolveTarget(DEFAULT_ROSTER, wanted, null)
+      return resolved.ok ? resolved.agent.id : null
+    }
+    expect(find("ANALYST")).toBe("analyst")
+    expect(find("redactor")).toBe("writer")
+    expect(find(" ")).toBeNull()
+    expect(find("ghost")).toBeNull()
+    // A name two agents share is refused, not guessed; an id still wins outright.
+    const team = normalizeTeam([{ id: "a1", name: "Ana" }, { id: "a2", name: "ana" }])
+    expect(resolveTarget(team, "Ana", null)).toEqual({ ok: false, refusal: expect.stringContaining("a1, a2") })
+    expect(resolveTarget(team, "A2", null)).toMatchObject({ ok: true, agent: { id: "a2" } })
   })
 
   it("reads the server-wide daily ceiling on hosted hires", () => {

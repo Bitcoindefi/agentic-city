@@ -27,6 +27,8 @@ import { OPENROUTER_COOKIE } from "@/lib/connections/openrouter"
 import { seal } from "@/lib/connections/sealed-cookie"
 import { evaluateAuth, isMcpRoute, isPublicMcpDoor } from "@/lib/auth/middleware"
 import { PUBLIC_MCP_PATH } from "@/lib/mcp/config"
+import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
+import { browserOwner } from "@/lib/solana/agent-owner"
 import { createApproval, getApproval } from "@/lib/mcp/approvals"
 import { createMemoryStore, setKvStoreForTests, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
@@ -175,9 +177,9 @@ describe("MCP routes", () => {
     const toolList = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/list" }, tokens.access_token)
     expect(toolList.status).toBe(200)
     const toolNames = ((await toolList.json()).result.tools as Array<{ name: string }>).map((tool) => tool.name)
-    expect(toolNames).toEqual(["list_agents", "get_agent_reputation", "hire_agent", "wallet_status", "front_door", "official_facts", "look", "browse", "search"])
+    expect(toolNames).toEqual(["my_team", "get_agent_reputation", "hire_agent", "wallet_status", "front_door", "official_facts", "look", "browse", "search"])
 
-    const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_agents", arguments: {} } }, tokens.access_token)
+    const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "my_team", arguments: {} } }, tokens.access_token)
     const listed = JSON.parse((await list.json()).result.content[0].text)
     expect(listed.agents).toEqual([{ id: "dev", name: "Dev", role: "Code" }])
 
@@ -205,6 +207,8 @@ describe("MCP routes", () => {
   })
 
   it("a funded wallet hires over MCP with the person's OpenRouter login and returns the receipt", async () => {
+    // With an 8004 owner secret the browser has an owner tag, which the payment attests.
+    process.env.SOLANA_SERVER_SECRET = "routes-owner-secret"
     const wallet = await createAgentWallet(UID)
     rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
     const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()]))
@@ -216,7 +220,9 @@ describe("MCP routes", () => {
     const [url, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
     expect(url).toBe(`${ORIGIN}/api/x402/agents/dev/task`)
     expect(JSON.parse(String(init.body)).agent).toEqual({ name: "Dev", role: "Code", connection: { provider: "openrouter", model: "x-ai/grok-4", apiKey: PERSON_KEY } })
-    expect((init.headers as Record<string, string>)["x-agentic-city-owner"]).toMatch(/^v1\./)
+    const header = (init.headers as Record<string, string>)[OWNER_HEADER]
+    expect(verifyOwnerAttestation(header, { agentId: "dev", task: "hola", rail: "solana" })).toEqual({ ownerTag: browserOwner(UID)?.tag })
+    expect(browserOwner(UID)?.tag).toMatch(/^[0-9a-f]{20}$/)
   })
 
   it("without the person's OpenRouter, an operator's MCP_AGENT_API_KEY makes the hosted model the fallback", async () => {

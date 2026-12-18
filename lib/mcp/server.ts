@@ -7,11 +7,11 @@ import type { AuthenticatedGrant } from "@/lib/mcp/oauth"
 import { CITY_INSTRUCTIONS, registerPublicCityTools, type PublicToolDeps } from "@/lib/mcp/public-tools"
 import { rosterFor } from "@/lib/mcp/roster"
 import { microToUsdc } from "@/lib/orchestration/budget"
-import type { IdentityStatus } from "@/lib/solana/agent-identity"
+import { IdentityError, type IdentityStatus } from "@/lib/solana/agent-identity"
 
 // The hire door's MCP server (/api/mcp), built per request around one authenticated grant
 // (stateless server: every request carries its bearer token, there is no session to keep between
-// serverless instances). It offers the person's agents (list_agents, get_agent_reputation,
+// serverless instances). It offers the person's agents (my_team, get_agent_reputation,
 // hire_agent, wallet_status) plus the city's public read-only tools from lib/mcp/public-tools.ts,
 // so one connector holds the whole city. Every failure comes back as a readable tool result with
 // isError, never as a stack trace.
@@ -49,7 +49,7 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
         "Agentic City lets you hire the person's AI agents. Each hire is a real x402 payment of " +
         `${microToUsdc(deps.priceMicro)} USDC on Solana devnet from the person's agents' wallet, within the daily cap they approved. ` +
         "Agents answer with the person's own OpenRouter login (or the city's hosted model when the operator offers one). " +
-        "Call list_agents first, hire only when an agent's role is needed, and show the person the receipt (tx and explorer link). " +
+        "Call my_team first (the person's own team; browse view=agents is the city's public directory, a different list), hire only when an agent's role is needed, and show the person the receipt (tx and explorer link). " +
         `The city's public tools are here too. ${CITY_INSTRUCTIONS}`,
     },
   )
@@ -58,9 +58,10 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
   const canRead = auth.scopes.includes(SCOPES.read)
   const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: true }
 
-  server.registerTool("list_agents", {
-    title: "List agents",
-    description: "The agents of the person's Agentic City team that this client can hire, with their roles and the price of one hire.",
+  server.registerTool("my_team", {
+    title: "My team",
+    description: "The agents of the person's own Agentic City team that this client can hire, with their ids, roles and the price of one hire. " +
+      "Not the city's public directory (that is browse with view=agents): only these ids can be hired or looked up with get_agent_reputation.",
     annotations: readOnly,
   }, guarded(async () => {
     if (!canRead && !auth.scopes.includes(SCOPES.hire)) return failure("This connection has no scope to see the team.")
@@ -75,24 +76,24 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
   server.registerTool("get_agent_reputation", {
     title: "Agent reputation (8004)",
     description: "The agent's identity and reputation in the 8004 Agent Registry on Solana devnet: whether it is registered, its asset and the average review score.",
-    inputSchema: { agentId: z.string().min(1).max(80).describe("The agent id from list_agents") },
+    inputSchema: { agentId: z.string().min(1).max(80).describe("The agent id from my_team") },
     annotations: readOnly,
   }, guarded(async ({ agentId }: { agentId: string }) => {
     if (!canRead) return failure("This connection was approved without scope agents:read.")
+    // Only the grant's own team: this tool reads the person's agents, not any id in the registry.
     const agent = roster.find((item) => item.id.toLowerCase() === agentId.trim().toLowerCase())
-    const id = agent?.id ?? agentId.trim()
+    if (!agent) return failure(`There is no agent with the id "${agentId.trim().slice(0, 60)}" on this team. Available: ${roster.map((item) => item.id).join(", ")}.`)
     let status: IdentityStatus
     try {
-      status = await deps.reputation(id, deps.ownerTag)
+      status = await deps.reputation(agent.id, deps.ownerTag)
     } catch (error) {
-      const message = error instanceof Error && /SOLANA_SERVER_SECRET|not configured/i.test(error.message)
-        ? "The 8004 registry is not configured on this server."
-        : "The 8004 registry could not be read just now. Try again in a moment."
-      return failure(message)
+      if (error instanceof IdentityError && error.status === 503) return failure("The 8004 registry is not configured on this server.")
+      if (error instanceof IdentityError) return failure(`The 8004 registry refused the request: ${error.message}`)
+      return failure("The 8004 registry could not be read just now. Try again in a moment.")
     }
     return text(JSON.stringify({
       agentId: status.agentId,
-      name: agent?.name ?? null,
+      name: agent.name,
       registered: status.registered,
       asset: status.asset,
       explorerUrl: status.explorerUrl,
@@ -106,9 +107,10 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
     description:
       `Hire one agent for a task and get its answer. Pays ${microToUsdc(deps.priceMicro)} USDC with x402 on Solana devnet from the person's agents' wallet and returns the receipt. ` +
       "The agent answers with the person's own OpenRouter login; if this connection has no model, nothing is paid and you get the page where the person connects OpenRouter. " +
-      "Over the daily cap nothing is paid: you get a link the person opens to approve, then call again with approvalId.",
+      "Over the daily cap nothing is paid: you get a link the person opens to approve, then call again with approvalId. " +
+      "Each paid hire is listed in the city's public receipts (browse view=receipts) with \"MCP client\" as the hirer; the task text is never published.",
     inputSchema: {
-      agentId: z.string().min(1).max(80).describe("The agent id from list_agents"),
+      agentId: z.string().min(1).max(80).describe("The agent id from my_team"),
       task: z.string().min(1).max(2000).describe("What the agent should do, specific and self-contained"),
       approvalId: z.string().max(64).optional().describe("Only after the person approved an over-cap hire in the browser"),
     },

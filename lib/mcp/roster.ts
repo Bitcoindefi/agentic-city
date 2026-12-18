@@ -70,11 +70,3 @@ export function rosterFor(team: McpAgent[] | null | undefined): McpAgent[] {
 export function agentModel(agent: McpAgent): string {
   return isOpenRouterModelId(agent.model) ? agent.model : DEFAULT_OPENROUTER_MODEL
 }
-
-export function findAgent(roster: McpAgent[], wanted: string): McpAgent | null {
-  const lowered = wanted.trim().toLowerCase()
-  if (!lowered) return null
-  return roster.find((agent) => agent.id.toLowerCase() === lowered)
-    ?? roster.find((agent) => agent.name.toLowerCase() === lowered)
-    ?? null
-}

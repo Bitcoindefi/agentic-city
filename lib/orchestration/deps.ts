@@ -5,9 +5,9 @@ import { createChatModel } from "@/lib/ai/stream"
 import { approvalKeyFromEnv, createApprovalSigner } from "@/lib/orchestration/approval"
 import { readCaps, usdcToMicro } from "@/lib/orchestration/budget"
 import type { ChatRunDeps } from "@/lib/orchestration/chat-run"
-import { DEFAULT_HANDOFF_CAPS, type HandoffDeps } from "@/lib/orchestration/handoff"
-import { ownerAttestationHeaders } from "@/lib/orchestration/owner-attestation"
-import { createOrchestratorFetch, payAgentTask, type HireRail, type PaidFetch } from "@/lib/orchestration/wallet"
+import { DEFAULT_HANDOFF_CAPS } from "@/lib/orchestration/handoff"
+import { OWNER_HEADER, ownerAttestationHeaders, signOwnerAttestation } from "@/lib/orchestration/owner-attestation"
+import { createOrchestratorFetch, payAgentTask, type HireRail, type HopResult, type PaidFetch, type TaskAgent } from "@/lib/orchestration/wallet"
 import { getKvStore } from "@/lib/security/kv-store"
 import { AGENT_TASK_PRICE } from "@/lib/solana/x402"
 
@@ -26,7 +26,7 @@ export function hireBaseUrl(requestUrl: string, env: Record<string, string | und
  * gets the Fund button, not a failed payment), then pays the task over x402 from that wallet.
  * A balance that cannot be read does not block the hire: the payment itself is the real check.
  */
-export function createWalletHire(input: { signer: KeyPairSigner; rpc: WalletRpc; paidFetch: PaidFetch; baseUrl: string; priceMicro: number; ownerTag?: string | null; env?: Record<string, string | undefined> }): NonNullable<HandoffDeps["hire"]> {
+export function createWalletHire(input: { signer: KeyPairSigner; rpc: WalletRpc; paidFetch: PaidFetch; baseUrl: string; priceMicro: number; ownerTag?: string | null; env?: Record<string, string | undefined> }): BalanceCheckedHire {
   return createBalanceCheckedHire({
     readBalance: () => getUsdcBalance(input.rpc, input.signer.address),
     paidFetch: input.paidFetch,
@@ -37,11 +37,21 @@ export function createWalletHire(input: { signer: KeyPairSigner; rpc: WalletRpc;
   })
 }
 
+/** A balance-checked hire. It also takes an agent without a connection (the hosted model). */
+export type BalanceCheckedHire = (agent: TaskAgent, task: string) => Promise<HopResult>
+
+/** Why a hosted-model task was refused before paying: the server cannot attest it. */
+export const HOSTED_UNSIGNED_ERROR = "hiring on the city's hosted model is not configured on this server (no secret to sign the task)"
+
 /**
  * The chain-neutral part of a hire: balance check (in USDC micro units), then the x402 payment.
  * With the browser's 8004 owner tag, each payment carries this server's owner attestation, so the
  * task route binds it to that owner's agent instead of legacy/<agentId> (the server-side request
  * has no browser cookies). Without a server secret the hire still goes, unattested.
+ *
+ * An agent without a connection answers with the server's hosted model, which the task route
+ * only runs with a valid attestation: such a task is always attested (with "no owner" when there
+ * is no tag), and refused before paying when it cannot be signed.
  */
 export function createBalanceCheckedHire(input: {
   readBalance: () => Promise<bigint>
@@ -51,7 +61,9 @@ export function createBalanceCheckedHire(input: {
   rail?: HireRail
   ownerTag?: string | null
   env?: Record<string, string | undefined>
-}): NonNullable<HandoffDeps["hire"]> {
+  /** Clock for the attestation timestamp (milliseconds). */
+  now?: () => number
+}): BalanceCheckedHire {
   return async (agent, task) => {
     let balance: bigint | null = null
     try {
@@ -62,9 +74,18 @@ export function createBalanceCheckedHire(input: {
     if (balance !== null && balance < BigInt(input.priceMicro)) {
       return { ok: false, code: "unfunded", balanceMicro: Number(balance), error: "the agents' wallet does not hold enough USDC" }
     }
-    const headers = input.ownerTag
-      ? ownerAttestationHeaders({ agentId: agent.id, task, ownerTag: input.ownerTag, rail: input.rail?.id ?? "solana" }, Date.now(), input.env)
-      : {}
+    const parts = { agentId: agent.id, task, ownerTag: input.ownerTag ?? null, rail: input.rail?.id ?? "solana" as const }
+    const now = input.now?.() ?? Date.now()
+    let headers: Record<string, string> = {}
+    if (!agent.connection) {
+      try {
+        headers = { [OWNER_HEADER]: signOwnerAttestation(parts, now, input.env) }
+      } catch {
+        return { ok: false, error: HOSTED_UNSIGNED_ERROR }
+      }
+    } else if (input.ownerTag) {
+      headers = ownerAttestationHeaders(parts, now, input.env)
+    }
     return payAgentTask({ baseUrl: input.baseUrl, agent, task, headers, ...(input.rail ? { rail: input.rail } : {}) }, input.paidFetch)
   }
 }

@@ -230,12 +230,39 @@ Do not hand-roll JSON-RPC. It is served by two doors:
 | Door | Route | Server | Tools |
 | --- | --- | --- | --- |
 | Public, anonymous | `app/api/mcp/public/route.ts` (POST `/api/mcp/public`) | `createPublicCityMcpServer()` in `lib/mcp/public-tools.ts` | the five city tools |
-| Hire, OAuth 2.1 | `app/api/mcp/route.ts` (POST `/api/mcp`) | `createAgenticCityMcpServer()` in `lib/mcp/server.ts` | `list_agents`, `get_agent_reputation`, `hire_agent`, `wallet_status`, plus the five city tools |
+| Hire, OAuth 2.1 | `app/api/mcp/route.ts` (POST `/api/mcp`) | `createAgenticCityMcpServer()` in `lib/mcp/server.ts` | `my_team`, `get_agent_reputation`, `hire_agent`, `wallet_status`, plus the five city tools |
 
 Both servers call `registerPublicCityTools()` from `lib/mcp/public-tools.ts`, so a city tool added
 there shows up on both doors. Paths live in `lib/mcp/config.ts` (`MCP_PATH`, `PUBLIC_MCP_PATH`);
 production wiring (receipts snapshot, origin) is `createPublicToolDeps()` in `lib/mcp/public-deps.ts`,
 which stays free of wallet and OAuth code so the anonymous door never loads it.
+
+File layout:
+
+| File | What it holds |
+| --- | --- |
+| `lib/mcp/config.ts` | Paths (`MCP_PATH`, `PUBLIC_MCP_PATH`, `CONNECT_PATH`), scopes, TTLs, cap defaults, `publicOrigin()`, `hostedHiresPerDay()` |
+| `lib/mcp/public-tools.ts` | The five city tools (`registerPublicCityTools()`), the public server, `CITY_INSTRUCTIONS` |
+| `lib/mcp/public-deps.ts` | Production wiring of the city tools (no wallet, OAuth or payment imports) |
+| `lib/mcp/server.ts` | The hire door's server: `my_team`, `get_agent_reputation`, `hire_agent`, `wallet_status`, plus the city tools; `guarded()` |
+| `lib/mcp/deps.ts` | Production wiring of the hire door (`createMcpDeps()`) |
+| `lib/mcp/hire.ts` | `hireOverMcp()` and `walletStatus()`: scopes, caps and approvals, model choice, then main's hire |
+| `lib/mcp/roster.ts` | The team snapshot a grant keeps (`normalizeTeam()`, `rosterFor()`, `agentModel()`) |
+| `lib/mcp/oauth.ts` | Clients, codes, tokens, grants; `authenticateAccessToken()`, `openGrantSeed()`, `openGrantOpenRouterKey()` |
+| `lib/mcp/crypto.ts` | Custody envelope: per-grant data key wrapped with HKDF over the server secret and the raw token; `sealGrantSecret()` / `openGrantSecret()` |
+| `lib/mcp/approvals.ts` | Pending approvals for a hire over a cap |
+| `lib/mcp/http.ts`, `lib/mcp/page-request.ts` | Response and CORS helpers; a Request built from a page's cookies |
+| `app/api/mcp/oauth/*`, `app/.well-known/*` | OAuth endpoints (register, authorize, token, revoke) and discovery metadata |
+| `app/api/mcp/grants`, `app/api/mcp/approvals` | Connected clients (list, disconnect) and approval decisions, for the browser |
+| `app/mcp/authorize`, `app/mcp/approve`, `components/mcp/*` | Consent page and form, the over-cap approval page, the connected-clients panel |
+
+The hire path reuses main's modules rather than copies: `resolveTarget()` and `recordHireReceipt()`
+from `lib/orchestration/handoff.ts`, `createBalanceCheckedHire()` from `lib/orchestration/deps.ts`
+(it also attests a hosted-model task, and refuses it unpaid when it cannot be signed),
+`SOLANA_HIRE_RAIL` and `payAgentTask()` from `lib/orchestration/wallet.ts`, the ledgers in
+`lib/orchestration/budget.ts`, `hostedConnection()` from `lib/orchestration/hosted-model.ts` and
+the owner attestation in `lib/orchestration/owner-attestation.ts`. `app/api/x402` never imports
+`lib/mcp`.
 
 A public city tool:
 
@@ -251,9 +278,21 @@ A public city tool:
    `app/api/mcp/routes.test.ts`, `app/connect/page.tsx` and
    `claude-plugin/skills/agentic-city/SKILL.md`.
 
-A tool that pays or reads the person's agents or wallet goes only in `lib/mcp/server.ts` (hire
-door), behind the grant's scopes, the per-grant and per-browser daily caps, and `guarded()`; test
-it in `lib/mcp/server.test.ts`.
+A hire-door tool (anything that pays or reads the person's agents or wallet) goes only in
+`lib/mcp/server.ts`:
+
+1. Register it in `createAgenticCityMcpServer()` with a zod input shape and annotations, and wrap
+   the handler in `guarded()`, so an unexpected error says nothing was paid and shows no internals.
+2. Check the grant's scopes first (`SCOPES.read`, `SCOPES.hire`) and answer a refusal with
+   `failure()`. Accept only agent ids on the grant's roster (`rosterFor(grant.team)`).
+3. Keep the logic in a module (`lib/mcp/hire.ts` or a new one) that takes `McpHireDeps`; anything
+   that spends goes through `hireOverMcp()` (per-grant and per-browser daily caps, approvals, the
+   hard ceiling, the hosted ceiling) and leaves a public `hire` receipt.
+4. Test it in `lib/mcp/server.test.ts` (SDK client over `InMemoryTransport`) and the logic in its
+   module's test; update the tool lists in `app/api/mcp/routes.test.ts`,
+   `app/api/mcp/public/route.test.ts` (it must not appear there), `app/connect/page.tsx`,
+   `lib/mcp/public-tools.ts` (the `front_door` connect section), the README MCP section,
+   `claude-plugin/README.md` and `claude-plugin/skills/agentic-city/SKILL.md`.
 
 `lib/auth/middleware.ts` lets every `/api/mcp*` route through without an API key: the hire door
 and its OAuth endpoints share an `mcp:<ip>` bucket, and the public door (`isPublicMcpDoor`) skips
