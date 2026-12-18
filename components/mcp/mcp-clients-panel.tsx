@@ -6,7 +6,7 @@ import { Check, Copy, Plug, Unplug } from "lucide-react"
 // "Conectar Claude Code / Cursor" and "Clientes MCP conectados": how to point an MCP client at
 // this server, and the clients this browser approved, each one revocable.
 
-type ConnectedClient = { id: string; clientName: string; redirectHost: string; scopes: string[]; capUsdc: string; createdAt: string; lastRefreshAt: string }
+type ConnectedClient = { id: string; clientName: string; redirectHost: string; scopes: string[]; capUsdc: string; ownModel?: boolean; createdAt: string; lastRefreshAt: string }
 
 function CopyLine({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false)
@@ -96,7 +96,7 @@ export function McpClientsPanel() {
           <li key={client.id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-[#050a12] px-3 py-2">
             <div className="min-w-0 flex-1">
               <p className="truncate text-xs text-slate-100">{client.clientName}</p>
-              <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
+              <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · {client.ownModel ? "responde tu OpenRouter" : "sin tu OpenRouter"} · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
             </div>
             <button type="button" onClick={() => void revoke(client.id)} disabled={busy !== null} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300/30 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-rose-200 disabled:opacity-50">
               <Unplug className="h-3 w-3" />{busy === client.id ? "…" : "Desconectar"}

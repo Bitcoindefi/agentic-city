@@ -122,6 +122,17 @@ export default async function ConnectPage() {
             con x402 desde la billetera de tus agentes, siempre dentro de ese tope; si se pasa, no se paga nada y te llega un
             link para aprobar esa contratación. Nadie te pide claves ni API keys.
           </p>
+          <p className="text-sm leading-6 text-slate-300">
+            Tus agentes responden con tu propio OpenRouter, conectado con tu cuenta: conectalo antes de aprobar (o desde la
+            misma página de aprobación) y la conexión lo usa. Si ya aprobaste un cliente sin OpenRouter, conectalo y volvé a
+            conectar el cliente.
+          </p>
+          <a
+            href="/api/connections/openrouter/start?returnTo=%2Fconnect"
+            className="inline-flex min-h-10 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 font-mono text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15"
+          >
+            Conectar OpenRouter con tu cuenta
+          </a>
           <Command>{hireUrl}</Command>
           <Command>{`claude mcp add --transport http agentic-city ${hireUrl}`}</Command>
           <ToolList tools={HIRE_TOOLS} />

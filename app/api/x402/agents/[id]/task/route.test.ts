@@ -10,7 +10,9 @@ import { createMemoryStore, setKvStoreForTests } from "@/lib/security/kv-store"
 import { getPaymentAgent } from "@/lib/solana/payment-bindings"
 import { createMemoryReceiptBackend, readReceiptLog, setReceiptBackendForTests } from "@/lib/receipts/log"
 import { USDC_DEVNET_MINT } from "@/lib/solana/payment-constants"
-import { HOSTED_HEADER, signHostedTask } from "@/lib/mcp/crypto"
+import { OWNER_HEADER, signOwnerAttestation } from "@/lib/orchestration/owner-attestation"
+import { browserIdCookie } from "@/lib/identity/browser-id"
+import { browserOwner } from "@/lib/solana/agent-owner"
 
 const settle = { success: true, transaction: "settle-sig", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", payer: "payer" }
 const paid = { ok: true, settle, payer: "payer", requirements: { amount: "10000", asset: "usdc-mint" } }
@@ -105,15 +107,75 @@ describe("POST /api/x402/agents/[id]/task", () => {
     expect(requirePayment).not.toHaveBeenCalled()
   })
 
-  describe("hosted tasks (hired from an MCP client)", () => {
+  describe("owner attestation (hires paid from this server)", () => {
+    const env = { ...process.env }
+    const OWNER = "0123456789abcdef0123"
+    const UID = "c".repeat(32)
+    beforeEach(() => {
+      delete process.env.CONNECTIONS_SECRET
+      delete process.env.CONNECTIONS_SECRET_PREVIOUS
+      process.env.BETTER_AUTH_SECRET = "owner-attestation-route-secret"
+      process.env.SOLANA_SERVER_SECRET = "owner-tag-test-secret"
+      setKvStoreForTests(createMemoryStore())
+    })
+    afterEach(() => {
+      process.env = { ...env }
+      setKvStoreForTests(null)
+    })
+
+    function attested(body: unknown, header: string | null, options: { id?: string; cookie?: string } = {}) {
+      const id = options.id ?? "agent-1"
+      const headers: Record<string, string> = { "content-type": "application/json" }
+      if (header) headers[OWNER_HEADER] = header
+      if (options.cookie) headers.cookie = options.cookie
+      return POST(new Request(`https://agentic-city.test/api/x402/agents/${id}/task`, { method: "POST", headers, body: JSON.stringify(body) }), { params: Promise.resolve({ id }) })
+    }
+
+    function cookieOwner(): { cookie: string; tag: string } {
+      const cookie = browserIdCookie(UID)
+      return { cookie: `${cookie.name}=${encodeURIComponent(cookie.value)}`, tag: browserOwner(UID)?.tag as string }
+    }
+
+    it("binds a Solana payment to the attested owner, with the caller's own model", async () => {
+      const header = signOwnerAttestation({ agentId: "agent-1", task: "hola", ownerTag: OWNER, rail: "solana" })
+      expect((await attested({ task: "hola", agent }, header)).status).toBe(200)
+      expect(await getPaymentAgent("settle-sig")).toBe(`${OWNER}/agent-1`)
+      expect(generate.mock.calls[0][0]).toEqual(agent.connection)
+    })
+
+    it("an attestation for another task or rail is ignored: the cookie owner is used, never a 403", async () => {
+      const { cookie, tag } = cookieOwner()
+      const otherTask = signOwnerAttestation({ agentId: "agent-1", task: "otra", ownerTag: OWNER, rail: "solana" })
+      expect((await attested({ task: "hola", agent }, otherTask, { cookie })).status).toBe(200)
+      expect(await getPaymentAgent("settle-sig")).toBe(`${tag}/agent-1`)
+
+      setKvStoreForTests(createMemoryStore())
+      const otherRail = signOwnerAttestation({ agentId: "agent-1", task: "hola", ownerTag: OWNER, rail: "arc" })
+      expect((await attested({ task: "hola", agent }, otherRail, { cookie })).status).toBe(200)
+      expect(await getPaymentAgent("settle-sig")).toBe(`${tag}/agent-1`)
+
+      // Neither a valid attestation nor a cookie: the legacy binding, as before.
+      setKvStoreForTests(createMemoryStore())
+      expect((await attested({ task: "hola", agent }, "v1.1.-.garbage")).status).toBe(200)
+      expect(await getPaymentAgent("settle-sig")).toBe("legacy/agent-1")
+    })
+
+    it("a valid attestation wins over the cookie owner", async () => {
+      const { cookie } = cookieOwner()
+      const header = signOwnerAttestation({ agentId: "agent-1", task: "hola", ownerTag: OWNER, rail: "solana" })
+      expect((await attested({ task: "hola", agent }, header, { cookie })).status).toBe(200)
+      expect(await getPaymentAgent("settle-sig")).toBe(`${OWNER}/agent-1`)
+    })
+  })
+
+  describe("hosted tasks (hired from an MCP client without the person's OpenRouter)", () => {
     const env = { ...process.env }
     beforeEach(() => {
       process.env.BETTER_AUTH_SECRET = "hosted-task-secret"
-      process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
-      process.env.MCP_HOSTED_ENABLED = "true"
-      delete process.env.MCP_AGENT_API_KEY
+      process.env.MCP_AGENT_API_KEY = "mcp-key-12345678"
       delete process.env.MCP_AGENT_MODEL
       delete process.env.MCP_AGENT_PROVIDER
+      delete process.env.MCP_HOSTED_ENABLED
     })
     afterEach(() => {
       process.env = { ...env }
@@ -121,33 +183,38 @@ describe("POST /api/x402/agents/[id]/task", () => {
 
     function hosted(body: unknown, header: string | null, id = "researcher") {
       const headers: Record<string, string> = { "content-type": "application/json" }
-      if (header) headers[HOSTED_HEADER] = header
+      if (header) headers[OWNER_HEADER] = header
       return POST(new Request(`https://agentic-city.test/api/x402/agents/${id}/task`, { method: "POST", headers, body: JSON.stringify(body) }), { params: Promise.resolve({ id }) })
     }
 
-    it("runs on the server's hosted model when signed by this server, binding the payment to the owner", async () => {
+    it("runs on the server's hosted model when attested by this server, binding the payment to the owner", async () => {
       setKvStoreForTests(createMemoryStore())
       try {
-        const header = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: "0123456789abcdef0123" })
+        const header = signOwnerAttestation({ agentId: "researcher", task: "hola", ownerTag: "0123456789abcdef0123", rail: "solana" })
         const res = await hosted({ task: "hola", agent: { name: "Investigadora", role: "Research", hosted: true } }, header)
         expect(res.status).toBe(200)
-        expect(generate.mock.calls[0][0]).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "gw-key-12345678" })
+        expect(generate.mock.calls[0][0]).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "mcp-key-12345678" })
         expect(await getPaymentAgent("settle-sig")).toBe("0123456789abcdef0123/researcher")
       } finally {
         setKvStoreForTests(null)
       }
     })
 
-    it("refuses unsigned or mismatched hosted tasks before charging", async () => {
+    it("refuses unattested or mismatched hosted tasks with 403 before charging", async () => {
       expect((await hosted({ task: "hola", agent: { hosted: true } }, null)).status).toBe(403)
-      const forOther = signHostedTask({ agentId: "writer", task: "hola", ownerTag: null })
+      const forOther = signOwnerAttestation({ agentId: "writer", task: "hola", ownerTag: null, rail: "solana" })
       expect((await hosted({ task: "hola", agent: { hosted: true } }, forOther)).status).toBe(403)
-      const ok = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: null })
-      // AI_GATEWAY_API_KEY without the explicit opt-in does not run the hosted model.
-      delete process.env.MCP_HOSTED_ENABLED
-      expect((await hosted({ task: "hola", agent: { hosted: true } }, ok)).status).toBe(503)
+      const forArc = signOwnerAttestation({ agentId: "researcher", task: "hola", ownerTag: null, rail: "arc" })
+      expect((await hosted({ task: "hola", agent: { hosted: true } }, forArc)).status).toBe(403)
+      expect(requirePayment).not.toHaveBeenCalled()
+      expect(generate).not.toHaveBeenCalled()
+    })
+
+    it("only an explicit MCP_AGENT_API_KEY turns the hosted model on (503 otherwise, before charging)", async () => {
+      const ok = signOwnerAttestation({ agentId: "researcher", task: "hola", ownerTag: null, rail: "solana" })
+      delete process.env.MCP_AGENT_API_KEY
+      process.env.AI_GATEWAY_API_KEY = "gw-key-12345678"
       process.env.MCP_HOSTED_ENABLED = "true"
-      delete process.env.AI_GATEWAY_API_KEY
       expect((await hosted({ task: "hola", agent: { hosted: true } }, ok)).status).toBe(503)
       expect(requirePayment).not.toHaveBeenCalled()
     })

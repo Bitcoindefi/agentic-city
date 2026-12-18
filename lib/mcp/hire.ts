@@ -3,17 +3,27 @@ import { getUsdcBalance, type WalletRpc } from "@/lib/agent-wallet/chain"
 import { takeLimits } from "@/lib/agent-wallet/limits"
 import { createApproval, releaseApproval, redeemApproval, type ApprovalReason } from "@/lib/mcp/approvals"
 import { DEFAULT_HOSTED_MAX_HIRES_PER_DAY, HIRES_PER_GRANT_PER_MINUTE, SCOPES } from "@/lib/mcp/config"
-import { HOSTED_HEADER, signHostedTask } from "@/lib/mcp/crypto"
-import { openGrantSeed, type AuthenticatedGrant } from "@/lib/mcp/oauth"
-import { findAgent, rosterFor, type McpAgent } from "@/lib/mcp/roster"
+import { openGrantOpenRouterKey, openGrantSeed, type AuthenticatedGrant } from "@/lib/mcp/oauth"
+import { agentModel, findAgent, rosterFor, type McpAgent } from "@/lib/mcp/roster"
 import { LEDGER_STEP_MICRO, microToUsdc, releaseDaily, reserveDaily, spentToday, type OrchestratorCaps, type Reservation } from "@/lib/orchestration/budget"
-import { payAgentTask, type HopReceipt, type PaidFetch } from "@/lib/orchestration/wallet"
+import { OWNER_HEADER, signOwnerAttestation } from "@/lib/orchestration/owner-attestation"
+import { payAgentTask, SOLANA_HIRE_RAIL, type HopReceipt, type PaidFetch } from "@/lib/orchestration/wallet"
+import { addressExplorerUrl } from "@/lib/receipts/explorer-links"
 import type { KvStore } from "@/lib/security/kv-store"
 
 // Hiring one agent from an MCP client. Same money path as the chat (an x402 payment on Solana
 // devnet, signed with the browser's agents' wallet), with two ledgers checked first: the
 // client's own daily cap (set on the consent page) and the browser's daily cap, which the chat
 // shares. Over either cap nothing is paid: the person gets a link to approve that one hire.
+//
+// Grants are Solana-only: the hire always pays on the Solana rail, from the seed sealed in the
+// grant, and never reads the Arc wallet cookie.
+//
+// Which model answers: the person's own OpenRouter login, sealed into the grant at consent, sent
+// as a normal connection so the task route takes its ordinary BYOK path. Only when the grant has
+// none does the city's hosted model answer, if the operator turned it on (MCP_AGENT_API_KEY);
+// those hires count against the server-wide daily ceiling. With neither, hire_agent explains how
+// to connect OpenRouter and the reading tools keep working.
 
 export type McpHireDeps = {
   store: KvStore
@@ -25,7 +35,7 @@ export type McpHireDeps = {
   priceMicro: number
   rpc: WalletRpc
   paidFetchFor: (signer: KeyPairSigner) => PaidFetch
-  /** False when no hosted model is configured: hiring is then off. */
+  /** True when the city's hosted model is configured: the fallback for grants without OpenRouter. */
   hostedReady: boolean
   /** The 8004 owner tag of the browser that approved the client. */
   ownerTag: string | null
@@ -34,8 +44,11 @@ export type McpHireDeps = {
   now?: () => Date
 }
 
+/** Who answers a hire: the person's OpenRouter (with that model id) or the city's hosted model. */
+export type HireModel = { source: "openrouter"; model: string } | { source: "hosted" }
+
 export type HireOutcome =
-  | { ok: true; agent: McpAgent; answer: string; receipt: HopReceipt }
+  | { ok: true; agent: McpAgent; answer: string; receipt: HopReceipt; model: HireModel }
   | { ok: false; message: string; approvalId?: string; approveUrl?: string; receipt?: HopReceipt }
 
 /** The ledger owner of one MCP grant (kept apart from the browser's ledger). */
@@ -52,6 +65,17 @@ export function approveUrl(origin: string, approvalId: string): string {
 
 export function walletPageUrl(origin: string): string {
   return `${origin}/mcp`
+}
+
+export function connectPageUrl(origin: string): string {
+  return `${origin}/connect`
+}
+
+/** The answer when a grant has no model to hire with. */
+export function noModelMessage(origin: string): string {
+  return "No model is connected to this MCP connection, so nothing was paid. " +
+    `Ask the person to connect OpenRouter with their own login (no API key to paste) at ${connectPageUrl(origin)}, ` +
+    "then reconnect this client so its approval includes it. The reading tools (list_agents, wallet_status and the city tools) keep working."
 }
 
 /** The signer of a grant's agents' wallet, checked against the address it was approved with. */
@@ -103,11 +127,19 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
   if (!auth.scopes.includes(SCOPES.hire)) return { ok: false, message: "This connection was approved without permission to hire (scope agents:hire). Reconnect the client to ask for it." }
   const task = input.task.trim()
   if (!task || task.length > 2000) return { ok: false, message: "Describe the task in 1 to 2000 characters." }
-  if (!deps.hostedReady) return { ok: false, message: "Hiring from MCP is not configured on this server (no hosted model). Nothing was paid." }
+
+  // The person's OpenRouter first; the hosted model only as the operator's opt-in fallback.
+  const ownKey = openGrantOpenRouterKey(auth)
+  if (grant.openrouter && !ownKey) {
+    return { ok: false, message: "The OpenRouter login of this connection could not be opened. Reconnect the client from the browser. Nothing was paid." }
+  }
+  const hosted = !ownKey && deps.hostedReady
+  if (!ownKey && !hosted) return { ok: false, message: noModelMessage(deps.origin) }
 
   const roster = rosterFor(grant.team)
   const agent = findAgent(roster, input.agentId)
   if (!agent) return { ok: false, message: `There is no agent "${input.agentId.slice(0, 60)}" on this team. Available: ${roster.map((item) => item.id).join(", ")}.` }
+  const model: HireModel = ownKey ? { source: "openrouter", model: agentModel(agent) } : { source: "hosted" }
 
   const minute = Math.floor((deps.now?.() ?? new Date()).getTime() / 60_000)
   const reservations: Reservation[] = []
@@ -139,15 +171,21 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
       }
       reservations.push(shared)
     }
-    // The server's own ceiling on hosted model spend, which no approval lifts.
-    const maxHosted = deps.hostedHiresPerDay ?? DEFAULT_HOSTED_MAX_HIRES_PER_DAY
-    const hosted = await reserveDaily(deps.store, HOSTED_LEDGER, LEDGER_STEP_MICRO, maxHosted * LEDGER_STEP_MICRO, deps.now?.())
-    if (!hosted.ok) {
-      await release(deps.store, reservations)
-      if (approvalId) await releaseApproval(deps.store, approvalId).catch(() => undefined)
-      return { ok: false, message: `This server reached its limit of ${maxHosted} hires over MCP for today (UTC); the hosted model runs on the operator's key. Try again tomorrow. Nothing was paid.` }
+    if (hosted) {
+      // The server's own ceiling on hosted model spend, which no approval lifts.
+      const maxHosted = deps.hostedHiresPerDay ?? DEFAULT_HOSTED_MAX_HIRES_PER_DAY
+      const ceiling = await reserveDaily(deps.store, HOSTED_LEDGER, LEDGER_STEP_MICRO, maxHosted * LEDGER_STEP_MICRO, deps.now?.())
+      if (!ceiling.ok) {
+        await release(deps.store, reservations)
+        if (approvalId) await releaseApproval(deps.store, approvalId).catch(() => undefined)
+        return {
+          ok: false,
+          message: `This server reached its limit of ${maxHosted} hires on the city's hosted model for today (UTC); it runs on the operator's key. ` +
+            `Try again tomorrow, or ask the person to connect their own OpenRouter at ${connectPageUrl(deps.origin)} and reconnect this client. Nothing was paid.`,
+        }
+      }
+      reservations.push(ceiling)
     }
-    reservations.push(hosted)
   } catch {
     await release(deps.store, reservations)
     if (approvalId) await releaseApproval(deps.store, approvalId).catch(() => undefined)
@@ -180,15 +218,23 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
     }
   }
 
-  let header: string
+  // The owner attestation binds the payment to the person's agent (the request carries no
+  // browser cookies). Hosted mode requires it; with the person's own model it is best-effort.
+  const rail = SOLANA_HIRE_RAIL
+  let headers: Record<string, string> = {}
   try {
-    header = signHostedTask({ agentId: agent.id, task, ownerTag: deps.ownerTag }, (deps.now?.() ?? new Date()).getTime())
+    headers = { [OWNER_HEADER]: signOwnerAttestation({ agentId: agent.id, task, ownerTag: deps.ownerTag, rail: rail.id }, (deps.now?.() ?? new Date()).getTime()) }
   } catch {
-    await undo()
-    return { ok: false, message: "Hiring from MCP is not configured on this server. Nothing was paid." }
+    if (hosted) {
+      await undo()
+      return { ok: false, message: "Hiring from MCP is not configured on this server. Nothing was paid." }
+    }
   }
 
-  const result = await payAgentTask({ baseUrl: deps.baseUrl, agent, task, hosted: { header: HOSTED_HEADER, value: header } }, deps.paidFetchFor(signer))
+  const hired = ownKey
+    ? { id: agent.id, name: agent.name, role: agent.role, connection: { provider: "openrouter" as const, model: agentModel(agent), apiKey: ownKey } }
+    : { id: agent.id, name: agent.name, role: agent.role }
+  const result = await payAgentTask({ baseUrl: deps.baseUrl, agent: hired, task, rail, headers }, deps.paidFetchFor(signer))
   if (!result.receipt) {
     await undo()
     const reason = result.ok ? "no payment receipt came back" : result.error.replace(/\.+$/, "")
@@ -197,7 +243,7 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
   if (!result.ok) {
     return { ok: false, receipt: result.receipt, message: `Paid ${microToUsdc(deps.priceMicro)} USDC to hire ${agent.name} (tx ${result.receipt.transaction}) but it could not finish: ${result.error.replace(/\.+$/, "")}.` }
   }
-  return { ok: true, agent, answer: result.answer, receipt: result.receipt }
+  return { ok: true, agent, answer: result.answer, receipt: result.receipt, model }
 }
 
 export type WalletStatus = {
@@ -208,9 +254,11 @@ export type WalletStatus = {
   caps: { thisClientPerDayUsdc: string; agentsWalletPerDayUsdc: string; hardPerDayUsdc: string }
   fundUrl: string
   explorerUrl: string
+  /** Who answers hires on this connection; "none" means hire_agent asks to connect OpenRouter. */
+  model: "openrouter" | "hosted" | "none"
 }
 
-export async function walletStatus(deps: Pick<McpHireDeps, "store" | "rpc" | "caps" | "priceMicro" | "origin" | "now">, auth: AuthenticatedGrant): Promise<WalletStatus> {
+export async function walletStatus(deps: Pick<McpHireDeps, "store" | "rpc" | "caps" | "priceMicro" | "origin" | "now" | "hostedReady">, auth: AuthenticatedGrant): Promise<WalletStatus> {
   const { grant } = auth
   let balance: bigint | null = null
   try {
@@ -228,6 +276,7 @@ export async function walletStatus(deps: Pick<McpHireDeps, "store" | "rpc" | "ca
     spentToday: { thisClientUsdc: microToUsdc(mine), agentsWalletUsdc: microToUsdc(shared) },
     caps: { thisClientPerDayUsdc: microToUsdc(grant.capMicro), agentsWalletPerDayUsdc: microToUsdc(deps.caps.perDayMicro), hardPerDayUsdc: microToUsdc(deps.caps.hardDayMicro) },
     fundUrl: walletPageUrl(deps.origin),
-    explorerUrl: `https://explorer.solana.com/address/${grant.address}?cluster=devnet`,
+    explorerUrl: addressExplorerUrl(grant.address),
+    model: grant.openrouter ? "openrouter" : deps.hostedReady ? "hosted" : "none",
   }
 }

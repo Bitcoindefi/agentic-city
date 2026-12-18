@@ -3,22 +3,25 @@
 import { useEffect, useState } from "react"
 
 // The Approve / Deny form of the MCP consent page. It also sends a snapshot of the team the
-// person configured in this browser (ids, names and roles only, never model keys), so the MCP
-// client hires the same agents the chat uses.
+// person configured in this browser (ids, names, roles and, for agents on OpenRouter, the model
+// id; never a key), so the MCP client hires the same agents the chat uses, on the same models.
 
 const CONNECTIONS_STORAGE_KEY = "agentic-city:connections:v1"
 
-type TeamSnapshot = Array<{ id: string; name: string; role: string }>
+type TeamSnapshot = Array<{ id: string; name: string; role: string; model?: string }>
 
 function readTeam(): TeamSnapshot {
   try {
-    const parsed = JSON.parse(localStorage.getItem(CONNECTIONS_STORAGE_KEY) || "{}") as { team?: { members?: unknown } }
+    const parsed = JSON.parse(localStorage.getItem(CONNECTIONS_STORAGE_KEY) || "{}") as { team?: { members?: unknown }; providers?: unknown }
     const members = Array.isArray(parsed.team?.members) ? parsed.team.members : []
+    const providers = Array.isArray(parsed.providers) ? parsed.providers as Array<Record<string, unknown>> : []
     return members.flatMap((member) => {
       if (!member || typeof member !== "object") return []
       const record = member as Record<string, unknown>
       if (typeof record.id !== "string" || typeof record.name !== "string") return []
-      return [{ id: record.id, name: record.name, role: typeof record.role === "string" ? record.role : "" }]
+      const connection = providers.find((item) => item && typeof item === "object" && item.id === record.connectionId)
+      const model = connection?.provider === "openrouter" && typeof connection.model === "string" ? connection.model : undefined
+      return [{ id: record.id, name: record.name, role: typeof record.role === "string" ? record.role : "", ...(model ? { model } : {}) }]
     }).slice(0, 5)
   } catch {
     return []

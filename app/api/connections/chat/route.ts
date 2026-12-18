@@ -11,6 +11,7 @@ import { createArcChatRunDeps } from "@/lib/rails/arc/deps"
 import { createChatRunDeps } from "@/lib/orchestration/deps"
 import { encodeEvent, type ChatStreamEvent } from "@/lib/orchestration/events"
 import type { RosterAgent } from "@/lib/orchestration/handoff"
+import { browserOwner, resolveAgentOwner } from "@/lib/solana/agent-owner"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -126,14 +127,20 @@ export async function POST(request: Request) {
   const sameOrigin = isStrictSameOrigin(req)
   let browser: { uid: string; cookies: CookieWrite[] } | null
   let deps: ChatRunDeps
+  // Hires are paid from this server, without the browser's cookies: each payment carries an owner
+  // attestation with this browser's owner tag, so the hired agent's payment binds to its owner.
+  const ownerTagFor = async (uid: string): Promise<string | null> => {
+    const owner = await resolveAgentOwner(req).catch(() => null)
+    return owner?.kind === "google" ? owner.tag : browserOwner(uid)?.tag ?? null
+  }
   if (rail.rail === "arc") {
     const arc = sameOrigin ? resolveArcAgentWallet(req, { create: true }) : null
     browser = arc
-    deps = createArcChatRunDeps(req.url, arc ? { uid: arc.uid, wallet: arc.wallet } : { uid: "anonymous", wallet: null })
+    deps = createArcChatRunDeps(req.url, arc ? { uid: arc.uid, wallet: arc.wallet, ownerTag: await ownerTagFor(arc.uid) } : { uid: "anonymous", wallet: null, ownerTag: null })
   } else {
     const solana = sameOrigin ? await resolveAgentWallet(req, { create: true }) : null
     browser = solana
-    deps = await createChatRunDeps(req.url, solana ? { uid: solana.uid, wallet: solana.wallet } : { uid: "anonymous", wallet: null })
+    deps = await createChatRunDeps(req.url, solana ? { uid: solana.uid, wallet: solana.wallet, ownerTag: await ownerTagFor(solana.uid) } : { uid: "anonymous", wallet: null, ownerTag: null })
   }
 
   const stream = new ReadableStream<Uint8Array>({

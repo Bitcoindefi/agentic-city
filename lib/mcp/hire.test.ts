@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { decideApproval, getApproval } from "@/lib/mcp/approvals"
 import { HIRES_PER_GRANT_PER_MINUTE } from "@/lib/mcp/config"
-import { HOSTED_HEADER, newDataKey, verifyHostedTask } from "@/lib/mcp/crypto"
+import { newDataKey } from "@/lib/mcp/crypto"
 import { grantLedger, grantSigner, hireOverMcp, HOSTED_LEDGER, walletStatus, type McpHireDeps } from "@/lib/mcp/hire"
-import { authenticateAccessToken, type AuthenticatedGrant } from "@/lib/mcp/oauth"
+import { authenticateAccessToken, openGrantOpenRouterKey, type AuthenticatedGrant } from "@/lib/mcp/oauth"
+import { DEFAULT_OPENROUTER_MODEL } from "@/lib/mcp/roster"
 import { LEDGER_STEP_MICRO, spentToday } from "@/lib/orchestration/budget"
+import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
 import type { PaidFetch } from "@/lib/orchestration/wallet"
 import { createMemoryStore, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
 import { ORIGIN, UID, connectGrant } from "@/__tests__/helpers/mcp"
 
+const PERSON_KEY = "sk-or-v1-person-key-1234"
 const TX = "5Xh1tTnL3qBGvzaZcvzPUVGuSkBH5YPbR1v4TRwMSiG1YpQ8GuRnrfV5K4vQ1gZb4E2xJ9qJXdT3Vd1fM8uEoW2"
 
 function okFetch(answer = "La respuesta del agente") {
@@ -23,9 +26,16 @@ describe("hiring over MCP", () => {
   let paidFetch: ReturnType<typeof okFetch>
   let deps: McpHireDeps
 
-  async function setup(options: { capMicro?: number; balance?: bigint | null; perDayMicro?: number; hardDayMicro?: number; scope?: string } = {}) {
+  /** `model`: "own" (the person's OpenRouter sealed in the grant), "hosted" (only the city's model), "both" or "none". */
+  async function setup(options: { capMicro?: number; balance?: bigint | null; perDayMicro?: number; hardDayMicro?: number; scope?: string; model?: "own" | "hosted" | "both" | "none" } = {}) {
     store = createMemoryStore()
-    const { tokens, wallet } = await connectGrant(store, { capMicro: options.capMicro ?? 20_000, scope: options.scope, team: [{ id: "researcher", name: "Investigadora", role: "Research" }, { id: "writer", name: "Redactor", role: "Write" }] })
+    const model = options.model ?? "own"
+    const { tokens, wallet } = await connectGrant(store, {
+      capMicro: options.capMicro ?? 20_000,
+      scope: options.scope,
+      team: [{ id: "researcher", name: "Investigadora", role: "Research", model: "anthropic/claude-sonnet-4" }, { id: "writer", name: "Redactor", role: "Write" }],
+      openrouterKey: model === "own" || model === "both" ? PERSON_KEY : null,
+    })
     const result = await authenticateAccessToken(store, tokens.access_token, ORIGIN)
     if (!result.ok) throw new Error("auth failed")
     auth = result.value
@@ -39,7 +49,7 @@ describe("hiring over MCP", () => {
       priceMicro: 10_000,
       rpc,
       paidFetchFor: () => paidFetch,
-      hostedReady: true,
+      hostedReady: model === "hosted" || model === "both",
       ownerTag: "0123456789abcdef0123",
     }
     return wallet
@@ -54,25 +64,69 @@ describe("hiring over MCP", () => {
     vi.restoreAllMocks()
   })
 
-  it("pays the agent's x402 task from the grant's wallet and returns the answer with the receipt", async () => {
+  it("pays the agent's x402 task on Solana from the grant's wallet, answering with the person's OpenRouter", async () => {
     await setup()
     const outcome = await hireOverMcp(deps, auth, { agentId: "Investigadora", task: "  Resumí x402  " })
-    expect(outcome).toMatchObject({ ok: true, agent: { id: "researcher" }, answer: "La respuesta del agente", receipt: { transaction: TX, explorerUrl: `https://explorer.solana.com/tx/${TX}?cluster=devnet` } })
+    expect(outcome).toMatchObject({
+      ok: true,
+      agent: { id: "researcher" },
+      answer: "La respuesta del agente",
+      receipt: { transaction: TX, explorerUrl: `https://explorer.solana.com/tx/${TX}?cluster=devnet` },
+      model: { source: "openrouter", model: "anthropic/claude-sonnet-4" },
+    })
     const [url, init] = paidFetch.mock.calls[0]
+    // The Solana rail: no ?network query, whatever the browser chose for the chat.
     expect(url).toBe(`${ORIGIN}/api/x402/agents/researcher/task`)
     const body = JSON.parse(String(init?.body))
-    expect(body).toEqual({ task: "Resumí x402", agent: { name: "Investigadora", role: "Research", hosted: true } })
-    const header = (init?.headers as Record<string, string>)[HOSTED_HEADER]
-    expect(verifyHostedTask(header, { agentId: "researcher", task: "Resumí x402" })).toEqual({ ownerTag: "0123456789abcdef0123" })
+    // A normal BYOK connection, so the task route takes its ordinary path.
+    expect(body).toEqual({ task: "Resumí x402", agent: { name: "Investigadora", role: "Research", connection: { provider: "openrouter", model: "anthropic/claude-sonnet-4", apiKey: PERSON_KEY } } })
+    const header = (init?.headers as Record<string, string>)[OWNER_HEADER]
+    expect(verifyOwnerAttestation(header, { agentId: "researcher", task: "Resumí x402", rail: "solana" })).toEqual({ ownerTag: "0123456789abcdef0123" })
+    expect(verifyOwnerAttestation(header, { agentId: "researcher", task: "Resumí x402", rail: "arc" })).toBeNull()
     expect(await spentToday(store, grantLedger(auth.grant.id))).toBe(10_000)
     expect(await spentToday(store, UID)).toBe(10_000)
+    // The person's own model does not count against the hosted ceiling.
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
   })
 
-  it("refuses before spending: no hire scope, no hosted model, bad task, unknown agent", async () => {
+  it("an agent without a model id answers with the default OpenRouter model", async () => {
+    await setup()
+    await hireOverMcp(deps, auth, { agentId: "writer", task: "Escribí" })
+    expect(JSON.parse(String(paidFetch.mock.calls[0][1]?.body)).agent.connection).toEqual({ provider: "openrouter", model: DEFAULT_OPENROUTER_MODEL, apiKey: PERSON_KEY })
+  })
+
+  it("prefers the person's OpenRouter over the hosted model when both exist", async () => {
+    await setup({ model: "both" })
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: true, model: { source: "openrouter" } })
+    expect(JSON.parse(String(paidFetch.mock.calls[0][1]?.body)).agent.hosted).toBeUndefined()
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
+  })
+
+  it("falls back to the hosted model, which requires the signed owner attestation", async () => {
+    await setup({ model: "hosted" })
+    expect(openGrantOpenRouterKey(auth)).toBeNull()
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: true, model: { source: "hosted" } })
+    const [, init] = paidFetch.mock.calls[0]
+    expect(JSON.parse(String(init?.body))).toEqual({ task: "uno", agent: { name: "Investigadora", role: "Research", hosted: true } })
+    expect(verifyOwnerAttestation((init?.headers as Record<string, string>)[OWNER_HEADER], { agentId: "researcher", task: "uno", rail: "solana" })).toEqual({ ownerTag: "0123456789abcdef0123" })
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(LEDGER_STEP_MICRO)
+  })
+
+  it("without the person's OpenRouter or a hosted model: a readable refusal pointing to /connect, and reading still works", async () => {
+    await setup({ model: "none" })
+    const outcome = await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })
+    expect(outcome).toMatchObject({ ok: false, message: expect.stringContaining(`${ORIGIN}/connect`) })
+    expect(outcome.ok ? "" : outcome.message).toContain("nothing was paid")
+    expect(paidFetch).not.toHaveBeenCalled()
+    expect(await spentToday(store, UID)).toBe(0)
+    expect(await spentToday(store, grantLedger(auth.grant.id))).toBe(0)
+    expect((await walletStatus(deps, auth)).model).toBe("none")
+  })
+
+  it("refuses before spending: no hire scope, bad task, unknown agent", async () => {
     await setup({ scope: "agents:read" })
     expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "x" })).toMatchObject({ ok: false, message: expect.stringContaining("agents:hire") })
     await setup()
-    expect(await hireOverMcp({ ...deps, hostedReady: false }, auth, { agentId: "researcher", task: "x" })).toMatchObject({ ok: false, message: expect.stringContaining("not configured") })
     expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "   " })).toMatchObject({ ok: false })
     expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "x".repeat(2001) })).toMatchObject({ ok: false })
     expect(await hireOverMcp(deps, auth, { agentId: "nobody", task: "x" })).toMatchObject({ ok: false, message: expect.stringContaining("researcher, writer") })
@@ -160,7 +214,7 @@ describe("hiring over MCP", () => {
   })
 
   it("stops at the server-wide daily ceiling on hosted hires, which an approval does not lift", async () => {
-    await setup({ capMicro: 10_000 })
+    await setup({ capMicro: 10_000, model: "hosted" })
     deps.hostedHiresPerDay = 1
     expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(true)
     expect(await spentToday(store, HOSTED_LEDGER)).toBe(LEDGER_STEP_MICRO)
@@ -168,7 +222,7 @@ describe("hiring over MCP", () => {
     const id = over.ok ? "" : over.approvalId as string
     expect(id).not.toBe("")
     await decideApproval(store, id, UID, "approve")
-    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "dos", approvalId: id })).toMatchObject({ ok: false, message: expect.stringContaining("limit of 1 hires over MCP") })
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "dos", approvalId: id })).toMatchObject({ ok: false, message: expect.stringContaining("limit of 1 hires on the city's hosted model") })
     // Refused before paying: the browser and client ledgers got their reservations back.
     expect(paidFetch).toHaveBeenCalledTimes(1)
     expect(await spentToday(store, UID)).toBe(10_000)
@@ -177,7 +231,7 @@ describe("hiring over MCP", () => {
     // The approval was given back, so it can be used once the ceiling allows.
     expect((await getApproval(store, id))?.status).toBe("approved")
 
-    await setup()
+    await setup({ model: "hosted" })
     deps.hostedHiresPerDay = 0
     expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("Nothing was paid") })
     expect(paidFetch).not.toHaveBeenCalled()
@@ -186,7 +240,7 @@ describe("hiring over MCP", () => {
   })
 
   it("a failed payment gives the hosted ceiling its hire back", async () => {
-    await setup()
+    await setup({ model: "hosted" })
     paidFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "facilitator down" }), { status: 402 }))
     expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(false)
     expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
@@ -206,18 +260,35 @@ describe("hiring over MCP", () => {
   })
 
   it("refuses when the grant's wallet cannot be opened", async () => {
-    await setup()
+    await setup({ model: "hosted" })
     const broken: AuthenticatedGrant = { ...auth, dataKey: newDataKey() }
     expect(await grantSigner(broken)).toBeNull()
-    expect(await hireOverMcp(deps, broken, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("could not be opened") })
+    expect(await hireOverMcp(deps, broken, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("agents' wallet of this connection could not be opened") })
+    expect(await spentToday(store, UID)).toBe(0)
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
+  })
+
+  it("refuses when the grant's sealed OpenRouter login cannot be opened, instead of falling back", async () => {
+    await setup({ model: "both" })
+    const broken: AuthenticatedGrant = { ...auth, dataKey: newDataKey() }
+    expect(await hireOverMcp(deps, broken, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("OpenRouter login of this connection could not be opened") })
+    expect(paidFetch).not.toHaveBeenCalled()
     expect(await spentToday(store, UID)).toBe(0)
   })
 
-  it("refuses when the server cannot sign hosted tasks", async () => {
-    await setup()
+  it("refuses a hosted hire when the server cannot sign the owner attestation", async () => {
+    await setup({ model: "hosted" })
     delete process.env.BETTER_AUTH_SECRET
     expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining("not configured") })
     expect(await spentToday(store, UID)).toBe(0)
+    expect(await spentToday(store, HOSTED_LEDGER)).toBe(0)
+  })
+
+  it("with the person's own model, a missing attestation does not block the hire", async () => {
+    await setup()
+    delete process.env.BETTER_AUTH_SECRET
+    expect((await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).ok).toBe(true)
+    expect((paidFetch.mock.calls[0][1]?.headers as Record<string, string>)[OWNER_HEADER]).toBeUndefined()
   })
 
   it("reports the wallet status with both ledgers and caps", async () => {
@@ -231,6 +302,7 @@ describe("hiring over MCP", () => {
       caps: { thisClientPerDayUsdc: "0.02", agentsWalletPerDayUsdc: "0.5", hardPerDayUsdc: "2" },
       fundUrl: `${ORIGIN}/mcp`,
       explorerUrl: `https://explorer.solana.com/address/${wallet.address}?cluster=devnet`,
+      model: "openrouter",
     })
     deps.rpc = (await fakeWalletRpc({ failRead: new Error("rpc down") })).rpc
     expect((await walletStatus(deps, auth)).balanceUsdc).toBeNull()

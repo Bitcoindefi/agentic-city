@@ -6,6 +6,7 @@ import { approvalKeyFromEnv, createApprovalSigner } from "@/lib/orchestration/ap
 import { readCaps, usdcToMicro } from "@/lib/orchestration/budget"
 import type { ChatRunDeps } from "@/lib/orchestration/chat-run"
 import { DEFAULT_HANDOFF_CAPS, type HandoffDeps } from "@/lib/orchestration/handoff"
+import { ownerAttestationHeaders } from "@/lib/orchestration/owner-attestation"
 import { createOrchestratorFetch, payAgentTask, type HireRail, type PaidFetch } from "@/lib/orchestration/wallet"
 import { getKvStore } from "@/lib/security/kv-store"
 import { AGENT_TASK_PRICE } from "@/lib/solana/x402"
@@ -25,17 +26,32 @@ export function hireBaseUrl(requestUrl: string, env: Record<string, string | und
  * gets the Fund button, not a failed payment), then pays the task over x402 from that wallet.
  * A balance that cannot be read does not block the hire: the payment itself is the real check.
  */
-export function createWalletHire(input: { signer: KeyPairSigner; rpc: WalletRpc; paidFetch: PaidFetch; baseUrl: string; priceMicro: number }): NonNullable<HandoffDeps["hire"]> {
+export function createWalletHire(input: { signer: KeyPairSigner; rpc: WalletRpc; paidFetch: PaidFetch; baseUrl: string; priceMicro: number; ownerTag?: string | null; env?: Record<string, string | undefined> }): NonNullable<HandoffDeps["hire"]> {
   return createBalanceCheckedHire({
     readBalance: () => getUsdcBalance(input.rpc, input.signer.address),
     paidFetch: input.paidFetch,
     baseUrl: input.baseUrl,
     priceMicro: input.priceMicro,
+    ownerTag: input.ownerTag,
+    env: input.env,
   })
 }
 
-/** The chain-neutral part of a hire: balance check (in USDC micro units), then the x402 payment. */
-export function createBalanceCheckedHire(input: { readBalance: () => Promise<bigint>; paidFetch: PaidFetch; baseUrl: string; priceMicro: number; rail?: HireRail }): NonNullable<HandoffDeps["hire"]> {
+/**
+ * The chain-neutral part of a hire: balance check (in USDC micro units), then the x402 payment.
+ * With the browser's 8004 owner tag, each payment carries this server's owner attestation, so the
+ * task route binds it to that owner's agent instead of legacy/<agentId> (the server-side request
+ * has no browser cookies). Without a server secret the hire still goes, unattested.
+ */
+export function createBalanceCheckedHire(input: {
+  readBalance: () => Promise<bigint>
+  paidFetch: PaidFetch
+  baseUrl: string
+  priceMicro: number
+  rail?: HireRail
+  ownerTag?: string | null
+  env?: Record<string, string | undefined>
+}): NonNullable<HandoffDeps["hire"]> {
   return async (agent, task) => {
     let balance: bigint | null = null
     try {
@@ -46,13 +62,17 @@ export function createBalanceCheckedHire(input: { readBalance: () => Promise<big
     if (balance !== null && balance < BigInt(input.priceMicro)) {
       return { ok: false, code: "unfunded", balanceMicro: Number(balance), error: "the agents' wallet does not hold enough USDC" }
     }
-    return payAgentTask({ baseUrl: input.baseUrl, agent, task, ...(input.rail ? { rail: input.rail } : {}) }, input.paidFetch)
+    const headers = input.ownerTag
+      ? ownerAttestationHeaders({ agentId: agent.id, task, ownerTag: input.ownerTag, rail: input.rail?.id ?? "solana" }, Date.now(), input.env)
+      : {}
+    return payAgentTask({ baseUrl: input.baseUrl, agent, task, headers, ...(input.rail ? { rail: input.rail } : {}) }, input.paidFetch)
   }
 }
 
 export async function createChatRunDeps(
   requestUrl: string,
-  browser: { uid: string; wallet: AgentWalletRecord | null },
+  /** `ownerTag`: the browser's 8004 owner tag, attested on each hire's payment. */
+  browser: { uid: string; wallet: AgentWalletRecord | null; ownerTag?: string | null },
   env: Record<string, string | undefined> = process.env,
   rpc: WalletRpc = createWalletRpc(serverRpcUrl(env)),
 ): Promise<ChatRunDeps> {
@@ -63,7 +83,7 @@ export async function createChatRunDeps(
   if (browser.wallet) {
     const signer = await signerFor(browser.wallet)
     const paidFetch = createOrchestratorFetch(signer, { maxAtomic: BigInt(priceMicro), rpcUrl: serverRpcUrl(env) })
-    hire = createWalletHire({ signer, rpc, paidFetch, baseUrl, priceMicro })
+    hire = createWalletHire({ signer, rpc, paidFetch, baseUrl, priceMicro, ownerTag: browser.ownerTag ?? null, env })
   }
 
   return {

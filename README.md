@@ -94,28 +94,39 @@ Connected clients are listed, and can be disconnected, in the Wallet tab or at `
   (RFC 7009). Tokens are stored in Redis only as hashes. Only `/api/mcp` is a protected resource:
   the public door never answers 401 and no metadata names it.
 - **Paying without your browser.** On approval, an encrypted copy (AES-256-GCM) of your agents'
-  wallet key is stored in Redis, bound to that connection. The data key that opens it is wrapped
-  with a key derived (HKDF) from the server secret and the live token, so Redis plus the server
-  secret is not enough: a live token is needed. Disconnecting the client deletes that copy.
+  wallet key is stored in Redis, only for that approved client (and only for a Solana devnet
+  wallet). The data key that opens it is wrapped with a key derived (HKDF) from the server secret
+  and the client's live token, so Redis plus the server secret is not enough: a live token is
+  needed. Disconnecting the client deletes that copy. A mainnet launch must replace this escrow
+  with a per-connection allowance wallet funded up to the connection's cap.
+- **Your model, by login.** If you connected OpenRouter with your account (no key to paste), the
+  consent page seals that OpenRouter key into the connection the same way, and every agent hired
+  over MCP answers with it, on the model your team chose for that agent (`openai/gpt-4o-mini`
+  when it has none). The consent page says which model will answer and links to the OpenRouter
+  login when you have not connected it. Disconnecting the client deletes that key too.
 - **Caps.** Each connection has its own daily cap (0.1 USDC by default, never above the wallet's
   cap, which it shares with the chat). Above it nothing is paid and the client gets a link so
   you can approve that hire in the browser.
-- **Hosted model.** Agents hired through MCP answer with a server model (`MCP_AGENT_MODEL`,
-  default `openai/gpt-4o-mini` through Vercel AI Gateway). It is off unless the operator opts
-  in: set `MCP_AGENT_API_KEY`, or `MCP_HOSTED_ENABLED=true` to reuse `AI_GATEWAY_API_KEY`
-  (that key alone does not switch it on). The paid task endpoint only runs the hosted model for
-  a request signed by this server (a 5-minute HMAC header bound to the agent, the task and the
-  owner), and only on the Solana rail. Hires are paid in devnet USDC, which does not cover the
-  model cost, so the server also stops at `MCP_HOSTED_MAX_HIRES_PER_DAY` hosted hires per UTC
-  day across every client (200 by default).
+- **Hosted model (fallback).** Only when a connection has no OpenRouter login, agents can answer
+  with the city's own model (`MCP_AGENT_MODEL`, default `openai/gpt-4o-mini` through Vercel AI
+  Gateway), and only if the operator sets `MCP_AGENT_API_KEY`; no other key turns it on. Without
+  either, `hire_agent` answers with the page where the person connects OpenRouter, and the
+  reading tools keep working. The paid task endpoint only runs the hosted model with this
+  server's owner attestation, and only on the Solana rail. Hosted hires are paid in devnet USDC,
+  which does not cover the model cost, so the server also stops at
+  `MCP_HOSTED_MAX_HIRES_PER_DAY` hosted hires per UTC day across every client (200 by default).
+- **Owner attestation.** Hires paid from the server (the chat's orchestration on either rail, and
+  MCP) carry an `x-agentic-city-owner` header: an HMAC over the agent, the task, the owner tag and
+  the rail, valid 5 minutes. The task endpoint binds the payment to that owner's agent (so 8004
+  reviews work), and falls back to the owner of the request's cookies when it is missing or does
+  not verify.
 - **Public door limits.** CORS is open (`*`) and each IP gets 120 requests a minute; over that it
   answers a JSON-RPC error with `Retry-After`.
 
 | Variable | Purpose |
 | --- | --- |
-| `BETTER_AUTH_SECRET` (or `CONNECTIONS_SECRET`) | Server secret for tokens, wallet-key wrapping and the hosted-task signature |
-| `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted model for MCP hires (setting the key turns hiring on) |
-| `MCP_HOSTED_ENABLED` | `true` reuses `AI_GATEWAY_API_KEY` for hosted hires; `false` turns them off |
+| `BETTER_AUTH_SECRET` (or `CONNECTIONS_SECRET`) | Server secret for tokens, wallet-key wrapping and the owner attestation |
+| `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted fallback model for MCP hires without the person's OpenRouter (only the key turns it on) |
 | `MCP_HOSTED_MAX_HIRES_PER_DAY` | Server-wide hosted hires per UTC day (default 200, `0` stops them) |
 | `MCP_GRANT_MAX_USDC_PER_DAY` | Default daily cap per connection |
 | `MCP_PUBLIC_ORIGIN` | Public origin used in OAuth metadata and in the addresses the tools give (optional) |

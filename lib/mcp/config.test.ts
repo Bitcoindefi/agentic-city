@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { authorizationServerMetadata, clampGrantCap, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
-import { DEFAULT_ROSTER, findAgent, hostedConnection, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
+import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, findAgent, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
 
 describe("MCP config", () => {
   it("defaults the client cap to 0.1 USDC/day, never above the browser cap", () => {
@@ -36,20 +36,29 @@ describe("MCP config", () => {
 })
 
 describe("MCP roster", () => {
-  it("keeps only ids, names and roles of a team snapshot", () => {
+  it("keeps only ids, names, roles and OpenRouter model ids of a team snapshot", () => {
     const team = normalizeTeam([
-      { id: "worker-1", name: "Researcher\n", role: "Research", connection: { apiKey: "secret" } },
+      { id: "worker-1", name: "Researcher\n", role: "Research", model: "anthropic/claude-sonnet-4", connection: { apiKey: "secret" } },
       { id: "worker-1", name: "Duplicate", role: "x" },
       { id: "bad id!", name: "Bad" },
       null,
       "nope",
       { id: "w2", name: "", role: "" },
+      { id: "w3", name: "Free", role: "r", model: "meta-llama/llama-3.1-8b-instruct:free" },
+      // A key in the model field is not a model id: it is dropped for the default.
+      { id: "w4", name: "Leaky", role: "r", model: "sk-or-v1-secretkeyvalue" },
     ])
     expect(team).toEqual([
-      { id: "worker-1", name: "Researcher", role: "Research" },
-      { id: "w2", name: "w2", role: "General assistant" },
+      { id: "worker-1", name: "Researcher", role: "Research", model: "anthropic/claude-sonnet-4" },
+      { id: "w2", name: "w2", role: "General assistant", model: DEFAULT_OPENROUTER_MODEL },
+      { id: "w3", name: "Free", role: "r", model: "meta-llama/llama-3.1-8b-instruct:free" },
+      { id: "w4", name: "Leaky", role: "r", model: DEFAULT_OPENROUTER_MODEL },
     ])
     expect(JSON.stringify(team)).not.toContain("secret")
+    // Agents of grants made before the model id existed answer with the default.
+    expect(agentModel({ id: "old", name: "Old", role: "r" })).toBe(DEFAULT_OPENROUTER_MODEL)
+    expect(agentModel(team[0])).toBe("anthropic/claude-sonnet-4")
+    expect(DEFAULT_ROSTER.every((agent) => agent.model === DEFAULT_OPENROUTER_MODEL)).toBe(true)
     expect(normalizeTeam("x")).toEqual([])
     expect(normalizeTeam(Array.from({ length: 9 }, (_, i) => ({ id: `a${i}`, name: `A${i}` })))).toHaveLength(5)
   })
@@ -61,20 +70,6 @@ describe("MCP roster", () => {
     expect(findAgent(DEFAULT_ROSTER, "redactor")?.id).toBe("writer")
     expect(findAgent(DEFAULT_ROSTER, " ")).toBeNull()
     expect(findAgent(DEFAULT_ROSTER, "ghost")).toBeNull()
-  })
-
-  it("configures the hosted model from env, off without an explicit opt-in", () => {
-    expect(hostedConnection({})).toBeNull()
-    // AI_GATEWAY_API_KEY alone (set for other features) does not switch hosted hiring on.
-    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345" })).toBeNull()
-    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "yes" })).toBeNull()
-    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "true" })).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "gw-key-12345" })
-    expect(hostedConnection({ MCP_AGENT_API_KEY: "mcp-key-12345" })).toEqual({ provider: "vercel-ai-gateway", model: "openai/gpt-4o-mini", apiKey: "mcp-key-12345" })
-    expect(hostedConnection({ MCP_AGENT_API_KEY: "mcp-key-12345", MCP_HOSTED_ENABLED: "false" })).toBeNull()
-    expect(hostedConnection({ AI_GATEWAY_API_KEY: "gw-key-12345", MCP_HOSTED_ENABLED: "true", MCP_AGENT_PROVIDER: "openrouter" })).toBeNull()
-    expect(hostedConnection({ MCP_AGENT_PROVIDER: "openrouter", MCP_AGENT_MODEL: "x/y", MCP_AGENT_API_KEY: "or-key-12345", AI_GATEWAY_API_KEY: "ignored-123" })).toEqual({ provider: "openrouter", model: "x/y", apiKey: "or-key-12345" })
-    expect(hostedConnection({ MCP_AGENT_PROVIDER: "openrouter", AI_GATEWAY_API_KEY: "gw-key-12345" })).toBeNull()
-    expect(hostedConnection({ MCP_AGENT_PROVIDER: "nope", MCP_AGENT_API_KEY: "k-12345678" })).toBeNull()
   })
 
   it("reads the server-wide daily ceiling on hosted hires", () => {

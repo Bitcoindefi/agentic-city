@@ -23,6 +23,8 @@ import { GET as grantsGet, DELETE as grantsDelete } from "@/app/api/mcp/grants/r
 import { POST as approvalsPost } from "@/app/api/mcp/approvals/route"
 import { AGENT_WALLET_COOKIE, agentWalletCookie, createAgentWallet } from "@/lib/agent-wallet/cookie"
 import { BROWSER_ID_COOKIE, browserIdCookie } from "@/lib/identity/browser-id"
+import { OPENROUTER_COOKIE } from "@/lib/connections/openrouter"
+import { seal } from "@/lib/connections/sealed-cookie"
 import { evaluateAuth, isMcpRoute, isPublicMcpDoor } from "@/lib/auth/middleware"
 import { PUBLIC_MCP_PATH } from "@/lib/mcp/config"
 import { createApproval, getApproval } from "@/lib/mcp/approvals"
@@ -32,6 +34,13 @@ import { ORIGIN, REDIRECT, UID, pkcePair } from "@/__tests__/helpers/mcp"
 
 function cookieHeader(cookies: Array<{ name: string; value: string }>) {
   return cookies.map((c) => `${c.name}=${encodeURIComponent(c.value)}`).join("; ")
+}
+
+const PERSON_KEY = "sk-or-v1-person-login-key"
+
+/** The person's OpenRouter login, as the OpenRouter callback stores it. */
+function openRouterCookie() {
+  return { name: OPENROUTER_COOKIE, value: seal({ key: PERSON_KEY, connectedAt: "2026-12-01T00:00:00.000Z" }) }
 }
 
 function form(path: string, fields: Record<string, string>, headers: Record<string, string> = {}) {
@@ -73,8 +82,10 @@ describe("MCP routes", () => {
     delete process.env.MCP_PUBLIC_ORIGIN
     delete process.env.ORCHESTRATOR_X402_BASE_URL
     process.env.BETTER_AUTH_SECRET = "mcp-routes-secret"
+    // No hosted model unless a test sets MCP_AGENT_API_KEY; AI_GATEWAY_API_KEY never turns it on.
     process.env.AI_GATEWAY_API_KEY = "gw-test-key-123"
-    process.env.MCP_HOSTED_ENABLED = "true"
+    delete process.env.MCP_AGENT_API_KEY
+    delete process.env.MCP_HOSTED_ENABLED
     store = createMemoryStore()
     setKvStoreForTests(store)
     rpcState.current = (await fakeWalletRpc()).rpc
@@ -91,7 +102,7 @@ describe("MCP routes", () => {
   async function connect(cookies = "") {
     const clientId = await registerClient()
     const { verifier, challenge } = pkcePair()
-    const res = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields(clientId, challenge), decision: "approve", cap: "0.05", team: JSON.stringify([{ id: "dev", name: "Dev", role: "Code" }]) }, cookies ? { cookie: cookies } : {}))
+    const res = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields(clientId, challenge), decision: "approve", cap: "0.05", team: JSON.stringify([{ id: "dev", name: "Dev", role: "Code", model: "x-ai/grok-4" }]) }, cookies ? { cookie: cookies } : {}))
     expect(res.status).toBe(303)
     const location = new URL(res.headers.get("location") as string)
     expect(location.origin + location.pathname).toBe(REDIRECT)
@@ -173,7 +184,17 @@ describe("MCP routes", () => {
     expect(wallet.caps.thisClientPerDayUsdc).toBe("0.05")
     expect(wallet.balanceUsdc).toBe("0")
 
-    // Empty wallet: the hire is refused before paying.
+    // No OpenRouter login and no hosted model: reading works, hiring says where to connect one.
+    expect(wallet.model).toBe("none")
+    const hire = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
+    const hired = (await hire.json()).result
+    expect(hired.isError).toBe(true)
+    expect(hired.content[0].text).toContain(`${ORIGIN}/connect`)
+    expect(paidState.fetch).not.toHaveBeenCalled()
+  })
+
+  it("an empty wallet is refused before paying, with the funding link", async () => {
+    const { tokens } = await connect(cookieHeader([openRouterCookie()]))
     const hire = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
     const hired = (await hire.json()).result
     expect(hired.isError).toBe(true)
@@ -181,14 +202,30 @@ describe("MCP routes", () => {
     expect(paidState.fetch).not.toHaveBeenCalled()
   })
 
-  it("a funded wallet hires over MCP and returns the receipt", async () => {
+  it("a funded wallet hires over MCP with the person's OpenRouter login and returns the receipt", async () => {
     const wallet = await createAgentWallet(UID)
     rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
-    const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID)]))
+    const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()]))
     const hire = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
     const result = (await hire.json()).result
     expect(result.isError).toBeFalsy()
     expect(result.content[0].text).toContain("sigABC")
+    expect(result.content[0].text).toContain("x-ai/grok-4 (the person's OpenRouter)")
+    const [url, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(`${ORIGIN}/api/x402/agents/dev/task`)
+    expect(JSON.parse(String(init.body)).agent).toEqual({ name: "Dev", role: "Code", connection: { provider: "openrouter", model: "x-ai/grok-4", apiKey: PERSON_KEY } })
+    expect((init.headers as Record<string, string>)["x-agentic-city-owner"]).toMatch(/^v1\./)
+  })
+
+  it("without the person's OpenRouter, an operator's MCP_AGENT_API_KEY makes the hosted model the fallback", async () => {
+    process.env.MCP_AGENT_API_KEY = "mcp-operator-key-123"
+    const wallet = await createAgentWallet(UID)
+    rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
+    const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID)]))
+    const hire = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
+    expect((await hire.json()).result.isError).toBeFalsy()
+    const [, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(String(init.body)).agent).toEqual({ name: "Dev", role: "Code", hosted: true })
   })
 
   it("the consent refuses cross-site posts, and denial goes back to the client", async () => {
@@ -238,12 +275,17 @@ describe("MCP routes", () => {
 
   it("the wallet panel lists and disconnects this browser's clients", async () => {
     const wallet = await createAgentWallet(UID)
-    const cookies = cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID)])
+    const cookies = cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()])
     const { tokens } = await connect(cookies)
     const listed = await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).json()
     expect(listed.clients).toHaveLength(1)
-    expect(listed.clients[0]).toMatchObject({ clientName: "Claude Code", capUsdc: "0.05" })
+    expect(listed.clients[0]).toMatchObject({ clientName: "Claude Code", capUsdc: "0.05", ownModel: true })
     expect(JSON.stringify(listed)).not.toContain("wallet")
+    expect(JSON.stringify(listed)).not.toContain(PERSON_KEY)
+    // The grant keeps the OpenRouter key sealed, never in clear.
+    const stored = await store.get(`mcp:grant:${listed.clients[0].id}`)
+    expect(JSON.parse(stored as string).openrouter).toMatchObject({ iv: expect.any(String), tag: expect.any(String), ct: expect.any(String) })
+    expect(stored).not.toContain(PERSON_KEY)
 
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies, origin: "https://evil.example" } }))).status).toBe(403)
     expect(await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`))).json()).toEqual({ ok: true, clients: [] })
@@ -254,6 +296,8 @@ describe("MCP routes", () => {
     expect((await del({ id: "f".repeat(32) }, { cookie: cookies, origin: ORIGIN })).status).toBe(404)
     expect((await del({ id: listed.clients[0].id }, { cookie: cookies, origin: ORIGIN })).status).toBe(200)
     expect((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, tokens.access_token)).status).toBe(401)
+    // Revoking deleted the grant with its sealed wallet seed and OpenRouter key.
+    expect(await store.get(`mcp:grant:${listed.clients[0].id}`)).toBeNull()
 
     setKvStoreForTests({ ...store, get: vi.fn().mockRejectedValue(new Error("down")) })
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).status).toBe(503)

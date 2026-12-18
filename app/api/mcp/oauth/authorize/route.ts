@@ -1,5 +1,6 @@
 import { resolveAgentWallet } from "@/lib/agent-wallet/cookie"
 import { isStrictSameOrigin } from "@/lib/connections/hydrate"
+import { readOpenRouterConnection } from "@/lib/connections/openrouter"
 import { appendCookies } from "@/lib/connections/sealed-cookie"
 import { clampGrantCap, publicOrigin } from "@/lib/mcp/config"
 import { readParams } from "@/lib/mcp/http"
@@ -11,7 +12,8 @@ export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
 // The person's decision on the consent page (/mcp/authorize). Only this site's own page may
-// post here: the browser's cookies are what identify the person and their agents' wallet.
+// post here: the browser's cookies are what identify the person, their agents' wallet and their
+// OpenRouter login, whose key is sealed into the grant so hires answer with the person's model.
 
 function page(message: string, status: number): Response {
   const safe = message.replace(/[<>&"]/g, (char) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" })[char] as string)
@@ -68,9 +70,13 @@ export async function POST(req: Request): Promise<Response> {
       wallet: browser.wallet,
       capMicro: clampGrantCap(form.cap),
       team: normalizeTeam(team),
+      openrouterKey: readOpenRouterConnection(req)?.key ?? null,
     })
     return redirect(successRedirect(request.redirectUri, code, request.state, origin), { req, list: browser.cookies })
   } catch {
     return page("No pudimos guardar la aprobación en este momento. Probá de nuevo.", 503)
+  } finally {
+    // The seed is sealed into the grant (and into the cookies already serialized): wipe this copy.
+    browser.wallet.seed.fill(0)
   }
 }

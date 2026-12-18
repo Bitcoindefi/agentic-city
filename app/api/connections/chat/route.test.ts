@@ -20,6 +20,7 @@ import { POST } from "@/app/api/connections/chat/route"
 import { POST as testRelay } from "@/app/api/connections/test/route"
 import { POST as runRelay } from "@/app/api/connections/run/route"
 import { createChatRunDeps } from "@/lib/orchestration/deps"
+import { browserOwner } from "@/lib/solana/agent-owner"
 
 const OWNER = "a".repeat(32)
 
@@ -145,6 +146,7 @@ describe("POST /api/connections/chat", () => {
 
   it("gives a same-origin browser its own agents' wallet, in cookies only", async () => {
     vi.stubEnv("BETTER_AUTH_SECRET", "chat-route-test-secret")
+    vi.stubEnv("SOLANA_SERVER_SECRET", "chat-route-owner-secret")
     try {
       useModels({ "anthropic/claude-opus-5": scriptedModel([textStep("ok")]) })
       vi.mocked(createChatRunDeps).mockClear()
@@ -159,6 +161,9 @@ describe("POST /api/connections/chat", () => {
       const browser = vi.mocked(createChatRunDeps).mock.calls[0][1]
       expect(browser.uid).toMatch(/^[0-9a-f]{32}$/)
       expect(browser.wallet?.address).toMatch(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/)
+      // Hires paid from the server attest this browser's owner (the new browser id, not legacy).
+      expect(browser.ownerTag).toBe(browserOwner(browser.uid)?.tag)
+      expect(browser.ownerTag).toMatch(/^[0-9a-f]{20}$/)
       const body = await res.text()
       expect(body).not.toContain(Buffer.from(browser.wallet!.seed).toString("base64url"))
 
@@ -166,7 +171,7 @@ describe("POST /api/connections/chat", () => {
       vi.mocked(createChatRunDeps).mockClear()
       const anonymous = await post({ message: "Hola", orchestrator: { connection }, members })
       expect(anonymous.headers.getSetCookie()).toEqual([])
-      expect(vi.mocked(createChatRunDeps).mock.calls[0][1]).toEqual({ uid: "anonymous", wallet: null })
+      expect(vi.mocked(createChatRunDeps).mock.calls[0][1]).toEqual({ uid: "anonymous", wallet: null, ownerTag: null })
     } finally {
       vi.unstubAllEnvs()
     }

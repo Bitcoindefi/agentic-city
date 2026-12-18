@@ -11,6 +11,7 @@ import {
   getGrant,
   isAllowedRedirectUri,
   listGrants,
+  openGrantOpenRouterKey,
   openGrantSeed,
   redirectHost,
   refreshTokens,
@@ -145,6 +146,43 @@ describe("MCP OAuth", () => {
       expect(auth.ok).toBe(true)
       if (!auth.ok) return
       expect(Array.from(openGrantSeed(auth.value) ?? [])).toEqual(Array.from(wallet.seed))
+    })
+
+    it("seals a seed only for a Solana devnet wallet", async () => {
+      const client = await newClient(store)
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, pkcePair().challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const wallet = await createAgentWallet(UID)
+      const input = { request: check.request, client, uid: UID, wallet, capMicro: 100_000, team: [] }
+      // Solana mainnet (and any other network) is refused: nothing is stored.
+      await expect(approveAuthorization(store, { ...input, network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" }, now())).rejects.toThrow(/devnet/)
+      await expect(approveAuthorization(store, { ...input, network: "eip155:5042002" }, now())).rejects.toThrow(/devnet/)
+      expect(await listGrants(store, UID)).toEqual([])
+      // Devnet, explicit or by default, is accepted.
+      expect((await approveAuthorization(store, { ...input, network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" }, now())).grant.address).toBe(wallet.address)
+    })
+
+    it("seals the person's OpenRouter key with the grant, opened only with a live token, deleted on revoke", async () => {
+      const key = "sk-or-v1-person-key-oauth"
+      const { tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: key })
+      expect(grant.openrouter).toBeDefined()
+      expect(JSON.stringify(await getGrant(store, grant.id))).not.toContain(key)
+      const auth = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      if (!auth.ok) throw new Error("auth failed")
+      expect(openGrantOpenRouterKey(auth.value)).toBe(key)
+      expect((await listGrants(store, UID))[0].ownModel).toBe(true)
+      // Without the token's data key it does not open.
+      expect(openGrantOpenRouterKey({ ...auth.value, dataKey: Buffer.alloc(32, 1) })).toBeNull()
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      expect(await getGrant(store, grant.id)).toBeNull()
+
+      // A grant made without an OpenRouter login has none.
+      const plain = await connectGrant(store, { now: now() })
+      const plainAuth = await authenticateAccessToken(store, plain.tokens.access_token, ORIGIN, now())
+      if (!plainAuth.ok) throw new Error("auth failed")
+      expect(plain.grant.openrouter).toBeUndefined()
+      expect(openGrantOpenRouterKey(plainAuth.value)).toBeNull()
+      expect((await listGrants(store, UID))[0].ownModel).toBe(false)
     })
 
     it("is single use: a second redemption fails and revokes the grant", async () => {

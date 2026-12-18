@@ -23,7 +23,8 @@ export const ARC_HIRE_RAIL: HireRail = { id: "arc", caip2: ARC_RAIL.caip2, asset
 
 export function createArcChatRunDeps(
   requestUrl: string,
-  browser: { uid: string; wallet: ArcAgentWalletRecord | null },
+  /** `ownerTag`: the browser's 8004 owner tag, attested on each hire's payment (rail "arc"). */
+  browser: { uid: string; wallet: ArcAgentWalletRecord | null; ownerTag?: string | null },
   env: Record<string, string | undefined> = process.env,
   options: { chain?: ArcChain; paidFetchFor?: (wallet: ArcAgentWalletRecord, maxAtomic: bigint) => PaidFetch } = {},
 ): ChatRunDeps {
@@ -39,7 +40,7 @@ export function createArcChatRunDeps(
       // Pays only this deployment's treasury when it is configured here; a remote base URL
       // (ORCHESTRATOR_X402_BASE_URL) is still bound by network, asset and amount.
       : createArcPaidFetch(arcAccountFor(wallet), { maxAtomic: BigInt(priceMicro), payTo: env.ORCHESTRATOR_X402_BASE_URL ? null : getArcPayTo(env) })
-    hire = createBalanceCheckedHire({ readBalance: () => chain.usdcBalance(wallet.address), paidFetch, baseUrl, priceMicro, rail: ARC_HIRE_RAIL })
+    hire = createBalanceCheckedHire({ readBalance: () => chain.usdcBalance(wallet.address), paidFetch, baseUrl, priceMicro, rail: ARC_HIRE_RAIL, ownerTag: browser.ownerTag ?? null, env })
   }
   return {
     modelFor: (connection) => createChatModel(connection),

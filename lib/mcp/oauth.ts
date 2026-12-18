@@ -7,8 +7,8 @@ import {
   newDataKey,
   newId,
   newToken,
-  openSeed,
-  sealSeed,
+  openGrantSecret,
+  sealGrantSecret,
   tokenHash,
   unwrapDataKey,
   verifyPkce,
@@ -16,6 +16,7 @@ import {
   type Sealed,
 } from "@/lib/mcp/crypto"
 import type { McpAgent } from "@/lib/mcp/roster"
+import { SOLANA_DEVNET_NETWORK } from "@/lib/solana/payment-constants"
 
 // The OAuth 2.1 authorization server behind the MCP endpoint, on top of the shared KV store:
 // dynamic client registration (RFC 7591), authorization code + PKCE S256, rotating refresh
@@ -39,6 +40,12 @@ export type McpClient = {
   client_uri?: string
 }
 
+/**
+ * One MCP client approved by one browser. Custody note: on devnet the grant keeps an encrypted
+ * copy of the agents' wallet seed (opened only with a live token of this client). A mainnet
+ * launch must replace this seed escrow with a per-grant allowance wallet, funded up to the
+ * grant's cap, so a client never holds a key to the person's whole wallet.
+ */
 export type Grant = {
   v: 1
   id: string
@@ -56,6 +63,11 @@ export type Grant = {
   team: McpAgent[]
   /** The wallet seed, encrypted under the grant's data key (see lib/mcp/crypto.ts). */
   wallet: Sealed
+  /**
+   * The person's OpenRouter login key (from their OpenRouter connection at consent), encrypted
+   * under the same data key. Hires answer with it; absent when they had not connected OpenRouter.
+   */
+  openrouter?: Sealed
   active: boolean
   createdAt: string
   refreshedAt: string
@@ -206,19 +218,43 @@ export async function checkAuthorizeRequest(store: KvStore, params: URLSearchPar
 
 // ---------------------------------------------------------------- grants and codes
 
+/** Grants pay on this network only; sealing a wallet seed anywhere else is refused. */
+export const GRANT_NETWORK = SOLANA_DEVNET_NETWORK
+
 /**
- * The person approved: stores the grant (with an encrypted copy of the wallet seed) and returns
- * a single-use authorization code. The grant stays inactive, and expires with the code, until
- * the client exchanges it.
+ * The person approved: stores the grant (with an encrypted copy of the wallet seed and, when they
+ * connected OpenRouter, of their OpenRouter key) and returns a single-use authorization code. The
+ * grant stays inactive, and expires with the code, until the client exchanges it.
+ * Refuses (throws) unless the wallet's network is Solana devnet: see the custody note on Grant.
  */
 export async function approveAuthorization(
   store: KvStore,
-  input: { request: AuthorizeRequest; client: McpClient; uid: string; wallet: AgentWalletRecord; capMicro: number; team: McpAgent[] },
+  input: {
+    request: AuthorizeRequest
+    client: McpClient
+    uid: string
+    wallet: AgentWalletRecord
+    capMicro: number
+    team: McpAgent[]
+    /** The person's OpenRouter login key, if they connected OpenRouter in this browser. */
+    openrouterKey?: string | null
+    /** CAIP-2 network of the agents' wallet (Solana devnet by default). */
+    network?: string
+  },
   now: Date = new Date(),
 ): Promise<{ code: string; grant: Grant }> {
+  if ((input.network ?? GRANT_NETWORK) !== SOLANA_DEVNET_NETWORK) {
+    throw new Error("MCP grants keep a wallet seed only on Solana devnet.")
+  }
   const grantId = newId()
   const dataKey = newDataKey()
   const iso = now.toISOString()
+  let openrouter: Sealed | undefined
+  if (typeof input.openrouterKey === "string" && input.openrouterKey.length >= 8) {
+    const keyBytes = Buffer.from(input.openrouterKey, "utf8")
+    openrouter = sealGrantSecret(dataKey, keyBytes, grantId, "openrouter")
+    keyBytes.fill(0)
+  }
   const grant: Grant = {
     v: 1,
     id: grantId,
@@ -230,7 +266,8 @@ export async function approveAuthorization(
     capMicro: input.capMicro,
     address: input.wallet.address,
     team: input.team,
-    wallet: sealSeed(dataKey, input.wallet.seed, grantId, input.wallet.address),
+    wallet: sealGrantSecret(dataKey, input.wallet.seed, grantId, "seed", input.wallet.address),
+    ...(openrouter ? { openrouter } : {}),
     active: false,
     createdAt: iso,
     refreshedAt: iso,
@@ -286,7 +323,10 @@ async function addToIndex(store: KvStore, uid: string, grantId: string): Promise
   await writeJson(store, KEY.index(uid), next, TTL.grantSeconds * 3)
 }
 
-/** Deletes a grant and its encrypted wallet copy. Tokens of a deleted grant stop working at once. */
+/**
+ * Deletes a grant with everything sealed in it (the wallet seed and the OpenRouter key). Tokens of
+ * a deleted grant stop working at once.
+ */
 export async function revokeGrant(store: KvStore, grantId: string, uid?: string): Promise<boolean> {
   const grant = await getGrant(store, grantId)
   if (!grant || (uid !== undefined && grant.uid !== uid)) return false
@@ -296,7 +336,17 @@ export async function revokeGrant(store: KvStore, grantId: string, uid?: string)
   return true
 }
 
-export type GrantSummary = { id: string; clientName: string; redirectHost: string; scopes: McpScope[]; capMicro: number; createdAt: string; lastRefreshAt: string }
+export type GrantSummary = {
+  id: string
+  clientName: string
+  redirectHost: string
+  scopes: McpScope[]
+  capMicro: number
+  /** True when hires answer with the person's own OpenRouter login. */
+  ownModel: boolean
+  createdAt: string
+  lastRefreshAt: string
+}
 
 export async function listGrants(store: KvStore, uid: string): Promise<GrantSummary[]> {
   const ids = (await readJson<string[]>(store, KEY.index(uid))) ?? []
@@ -304,7 +354,7 @@ export async function listGrants(store: KvStore, uid: string): Promise<GrantSumm
   for (const id of ids) {
     const grant = await getGrant(store, id)
     if (!grant || !grant.active || grant.uid !== uid) continue
-    grants.push({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt })
+    grants.push({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, ownModel: Boolean(grant.openrouter), createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt })
   }
   return grants
 }
@@ -432,9 +482,20 @@ export async function authenticateAccessToken(store: KvStore, token: string | nu
   return { ok: true, value: { grant, scopes: record.scopes, dataKey } }
 }
 
-/** The wallet seed of an authenticated grant. */
+/** The wallet seed of an authenticated grant. The caller zeroes it after use. */
 export function openGrantSeed(value: AuthenticatedGrant): Uint8Array | null {
-  return openSeed(value.dataKey, value.grant.wallet, value.grant.id, value.grant.address)
+  const seed = openGrantSecret(value.dataKey, value.grant.wallet, value.grant.id, "seed", value.grant.address)
+  return seed ? new Uint8Array(seed.buffer, seed.byteOffset, seed.length) : null
+}
+
+/** The person's OpenRouter key sealed in an authenticated grant, or null when it has none. */
+export function openGrantOpenRouterKey(value: AuthenticatedGrant): string | null {
+  if (!value.grant.openrouter) return null
+  const plain = openGrantSecret(value.dataKey, value.grant.openrouter, value.grant.id, "openrouter")
+  if (!plain) return null
+  const key = plain.toString("utf8")
+  plain.fill(0)
+  return key.length >= 8 ? key : null
 }
 
 export function bearerToken(req: Request): string | null {

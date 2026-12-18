@@ -1,13 +1,16 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto"
+import { serverSecrets } from "@/lib/connections/sealed-cookie"
 
 // Cryptography for the MCP grants: opaque tokens (stored only as hashes), PKCE S256, and the
-// envelope that keeps a copy of the agents' wallet key usable only while a token is alive.
+// envelope that keeps a grant's secrets usable only while one of its tokens is alive.
 //
-// The wallet seed of a grant is encrypted (AES-256-GCM) under a random data key. That data key
+// A grant's secrets (the agents' wallet seed and, when the person logged in to OpenRouter, their
+// OpenRouter key) are encrypted (AES-256-GCM) under a random per-grant data key. That data key
 // is never stored in clear: it is wrapped under a key derived (HKDF-SHA256) from the server
 // secret AND the raw bearer token, with the grant id and the token kind as domain separation.
 // Redis only holds token hashes, so a copy of Redis plus the server secret still cannot open a
-// wallet without a live token; revoking a grant deletes the ciphertext itself.
+// grant without a live token; revoking a grant deletes the ciphertexts themselves.
+// The server secrets are the shared list of lib/connections/sealed-cookie.ts.
 
 export type TokenKind = "code" | "access" | "refresh"
 
@@ -48,13 +51,6 @@ export function verifyPkce(verifier: unknown, challenge: string): boolean {
   const computed = Buffer.from(createHash("sha256").update(verifier).digest("base64url"))
   const expected = Buffer.from(challenge)
   return computed.length === expected.length && timingSafeEqual(computed, expected)
-}
-
-/** The server secrets, current first. The same pair the sealed cookies use. */
-export function serverSecrets(env: Record<string, string | undefined> = process.env): string[] {
-  const current = env.CONNECTIONS_SECRET?.trim() || env.BETTER_AUTH_SECRET?.trim() || ""
-  const previous = env.CONNECTIONS_SECRET_PREVIOUS?.trim() || ""
-  return [current, previous].filter((value, index, all) => value && all.indexOf(value) === index)
 }
 
 export type Sealed = { iv: string; tag: string; ct: string }
@@ -103,46 +99,30 @@ export function unwrapDataKey(wrapped: Sealed, token: string, grantId: string, k
   return null
 }
 
-/** The wallet seed, encrypted under the grant's data key and bound to the grant and address. */
-export function sealSeed(dataKey: Buffer, seed: Uint8Array, grantId: string, address: string): Sealed {
-  return encrypt(dataKey, Buffer.from(seed), `seed:${grantId}:${address}`)
+/** What a grant keeps sealed: the agents' wallet seed, and the person's OpenRouter login key. */
+export type GrantSecretLabel = "seed" | "openrouter"
+
+function grantSecretAad(label: GrantSecretLabel, grantId: string, bind: string): string {
+  // "seed:<grant>:<address>" is the format grants sealed before the label existed; kept as is.
+  return `${label}:${grantId}:${bind}`
 }
 
-export function openSeed(dataKey: Buffer, sealed: Sealed, grantId: string, address: string): Uint8Array | null {
-  const plain = decrypt(dataKey, sealed, `seed:${grantId}:${address}`)
-  return plain && plain.length === 32 ? new Uint8Array(plain) : null
+/**
+ * Seals one secret of a grant under its data key (AES-256-GCM). The AAD names the label, the
+ * grant and `bind` (the wallet address for the seed), so a ciphertext cannot be swapped between
+ * grants or between kinds of secret.
+ */
+export function sealGrantSecret(dataKey: Buffer, bytes: Uint8Array, grantId: string, label: GrantSecretLabel, bind = ""): Sealed {
+  return encrypt(dataKey, Buffer.from(bytes), grantSecretAad(label, grantId, bind))
 }
 
-// Server-to-server proof that a paid task request comes from this server's MCP hire and may run
-// on the hosted model. Bound to the agent, the task, the owner and a timestamp.
-
-export const HOSTED_HEADER = "x-agentic-city-hosted"
-const HOSTED_MAX_AGE_SECONDS = 300
-
-function hostedMac(secret: string, parts: { agentId: string; task: string; ownerTag: string; ts: number }): string {
-  const taskHash = createHash("sha256").update(parts.task).digest("hex")
-  return createHmac("sha256", `agentic-city:mcp-hosted:v1:${secret}`).update(`${parts.agentId}\n${taskHash}\n${parts.ownerTag}\n${parts.ts}`).digest("base64url")
-}
-
-export function signHostedTask(parts: { agentId: string; task: string; ownerTag: string | null }, now: number = Date.now(), env: Record<string, string | undefined> = process.env): string {
-  const [secret] = serverSecrets(env)
-  if (!secret) throw new Error("Set BETTER_AUTH_SECRET (or CONNECTIONS_SECRET) to hire from MCP.")
-  const ts = Math.floor(now / 1000)
-  const ownerTag = parts.ownerTag ?? "-"
-  return `v1.${ts}.${ownerTag}.${hostedMac(secret, { agentId: parts.agentId, task: parts.task, ownerTag, ts })}`
-}
-
-/** Checks the header; returns the owner tag it vouches for ("" when none) or null when invalid. */
-export function verifyHostedTask(header: string | null, parts: { agentId: string; task: string }, now: number = Date.now(), env: Record<string, string | undefined> = process.env): { ownerTag: string | null } | null {
-  if (!header) return null
-  const match = /^v1\.(\d{1,12})\.([0-9a-f]{20}|-)\.([A-Za-z0-9_-]{43})$/.exec(header)
-  if (!match) return null
-  const ts = Number(match[1])
-  if (Math.abs(Math.floor(now / 1000) - ts) > HOSTED_MAX_AGE_SECONDS) return null
-  const given = Buffer.from(match[3])
-  for (const secret of serverSecrets(env)) {
-    const expected = Buffer.from(hostedMac(secret, { agentId: parts.agentId, task: parts.task, ownerTag: match[2], ts }))
-    if (expected.length === given.length && timingSafeEqual(expected, given)) return { ownerTag: match[2] === "-" ? null : match[2] }
+/** Opens a grant secret; null when it does not open. A seed must be exactly 32 bytes. */
+export function openGrantSecret(dataKey: Buffer, sealed: Sealed, grantId: string, label: GrantSecretLabel, bind = ""): Buffer | null {
+  const plain = decrypt(dataKey, sealed, grantSecretAad(label, grantId, bind))
+  if (!plain) return null
+  if (label === "seed" && plain.length !== 32) {
+    plain.fill(0)
+    return null
   }
-  return null
+  return plain
 }

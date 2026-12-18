@@ -53,7 +53,7 @@ export function createOrchestratorFetch(signer: KeyPairSigner, options: { maxAto
 
 /** Where a hire pays: Solana devnet by default, or Arc testnet (see lib/rails). */
 export type HireRail = { id: RailId; caip2: string; asset: string; explorerTx: (tx: string) => string }
-const SOLANA_HIRE_RAIL: HireRail = { id: "solana", caip2: SOLANA_DEVNET_CAIP2, asset: USDC_DEVNET_ADDRESS, explorerTx: explorerTxUrl }
+export const SOLANA_HIRE_RAIL: HireRail = { id: "solana", caip2: SOLANA_DEVNET_CAIP2, asset: USDC_DEVNET_ADDRESS, explorerTx: explorerTxUrl }
 
 function receiptFromBody(value: unknown, rail: HireRail): HopReceipt | null {
   if (!value || typeof value !== "object") return null
@@ -95,12 +95,16 @@ function receiptFromHeader(response: Response, rail: HireRail): HopReceipt | nul
 export async function payAgentTask(
   input: {
     baseUrl: string
-    /** Without a connection the task runs on the server's hosted model; then `hosted` must carry its signed header. */
+    /**
+     * Without a connection the task runs on the server's hosted model, which the task route only
+     * allows with a valid owner attestation in `headers` (lib/orchestration/owner-attestation.ts).
+     */
     agent: Omit<HireAgent, "connection"> & { connection?: ByokModelConnection }
     task: string
     timeoutMs?: number
     rail?: HireRail
-    hosted?: { header: string; value: string }
+    /** Extra request headers, such as the owner attestation. They cannot replace content-type. */
+    headers?: Record<string, string>
   },
   paidFetch: PaidFetch,
 ): Promise<HopResult> {
@@ -108,8 +112,7 @@ export async function payAgentTask(
   const query = rail.id === "solana" ? "" : `?network=${rail.id}`
   const url = `${input.baseUrl.replace(/\/+$/, "")}/api/x402/agents/${encodeURIComponent(input.agent.id)}/task${query}`
   const connection = input.agent.connection
-  const headers: Record<string, string> = { "content-type": "application/json" }
-  if (input.hosted) headers[input.hosted.header] = input.hosted.value
+  const headers: Record<string, string> = { ...input.headers, "content-type": "application/json" }
   let response: Response
   try {
     response = await paidFetch(url, {

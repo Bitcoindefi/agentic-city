@@ -48,6 +48,7 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
       instructions:
         "Agentic City lets you hire the person's AI agents. Each hire is a real x402 payment of " +
         `${microToUsdc(deps.priceMicro)} USDC on Solana devnet from the person's agents' wallet, within the daily cap they approved. ` +
+        "Agents answer with the person's own OpenRouter login (or the city's hosted model when the operator offers one). " +
         "Call list_agents first, hire only when an agent's role is needed, and show the person the receipt (tx and explorer link). " +
         `The city's public tools are here too. ${CITY_INSTRUCTIONS}`,
     },
@@ -104,6 +105,7 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
     title: "Hire an agent",
     description:
       `Hire one agent for a task and get its answer. Pays ${microToUsdc(deps.priceMicro)} USDC with x402 on Solana devnet from the person's agents' wallet and returns the receipt. ` +
+      "The agent answers with the person's own OpenRouter login; if this connection has no model, nothing is paid and you get the page where the person connects OpenRouter. " +
       "Over the daily cap nothing is paid: you get a link the person opens to approve, then call again with approvalId.",
     inputSchema: {
       agentId: z.string().min(1).max(80).describe("The agent id from list_agents"),
@@ -125,6 +127,7 @@ export function createAgenticCityMcpServer(deps: McpToolDeps, auth: Authenticate
       amountUsdc: microToUsdc(deps.priceMicro),
       network: outcome.receipt.network,
       payer: outcome.receipt.payer,
+      model: outcome.model.source === "openrouter" ? `${outcome.model.model} (the person's OpenRouter)` : "the city's hosted model",
     }
     return text(`${outcome.agent.name} answered:\n\n${outcome.answer}\n\nReceipt: ${JSON.stringify(receipt)}`)
   }))

@@ -1,10 +1,13 @@
 import { redirect } from "next/navigation"
 import { readAgentWallet } from "@/lib/agent-wallet/cookie"
 import { ConsentForm } from "@/components/mcp/consent-form"
+import { readOpenRouterConnection } from "@/lib/connections/openrouter"
 import { GRANT_CAP_CHOICES, SCOPE_LABELS, defaultGrantCapMicro, publicOrigin } from "@/lib/mcp/config"
 import { checkAuthorizeRequest } from "@/lib/mcp/oauth"
 import { pageRequest } from "@/lib/mcp/page-request"
+import { DEFAULT_OPENROUTER_MODEL } from "@/lib/mcp/roster"
 import { microToUsdc, readCaps, usdcToMicro } from "@/lib/orchestration/budget"
+import { hostedConnection } from "@/lib/orchestration/hosted-model"
 import { getKvStore } from "@/lib/security/kv-store"
 import { AGENT_TASK_PRICE } from "@/lib/solana/payment-constants"
 
@@ -50,6 +53,14 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
   const choices = GRANT_CAP_CHOICES.filter((choice) => (usdcToMicro(choice) ?? 0) <= caps.perDayMicro)
   const wallet = readAgentWallet(req)?.record.address ?? null
   const price = microToUsdc(usdcToMicro(AGENT_TASK_PRICE) ?? 10_000)
+  // Who will answer the hires: the person's OpenRouter login, else the city's hosted model.
+  const ownModel = Boolean(readOpenRouterConnection(req))
+  const hostedModel = !ownModel && Boolean(hostedConnection())
+  const loginFailed = raw.openrouter === "error"
+  // The OpenRouter login comes back to this same consent page (same request, same PKCE challenge).
+  const back = new URLSearchParams(params)
+  back.delete("openrouter")
+  const loginHref = `/api/connections/openrouter/start?returnTo=${encodeURIComponent(`/mcp/authorize?${back.toString()}`)}`
 
   return (
     <Shell>
@@ -59,9 +70,27 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
       <ul className="mt-2 space-y-1.5 text-sm text-slate-300">
         {request.scopes.map((scope) => <li key={scope}>· {SCOPE_LABELS[scope]}</li>)}
       </ul>
+      <h2 className="mt-5 text-[10px] uppercase tracking-[.2em] text-slate-400">Quién responde</h2>
+      {ownModel ? (
+        <p className="mt-2 text-sm leading-6 text-slate-300">
+          Tu OpenRouter, conectado con tu cuenta. Cada agente usa el modelo que le elegiste en tu equipo (si no tiene, <span className="font-mono text-cyan-100">{DEFAULT_OPENROUTER_MODEL}</span>) y el uso lo ves en tu cuenta de OpenRouter.
+        </p>
+      ) : (
+        <div className="mt-2 space-y-2 text-sm leading-6 text-slate-300">
+          <p>
+            {hostedModel
+              ? "Todavía no conectaste OpenRouter: por ahora responde el modelo de la ciudad, que pone el operador con un límite diario."
+              : "Todavía no conectaste OpenRouter y esta ciudad no ofrece un modelo propio: el cliente va a poder ver tus agentes y tu wallet, pero no contratar hasta que lo conectes."}
+          </p>
+          {loginFailed ? <p role="alert" className="text-xs text-rose-200">No se pudo conectar OpenRouter. Probá de nuevo.</p> : null}
+          <a href={loginHref} className="inline-flex min-h-10 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15">Conectar OpenRouter con tu cuenta</a>
+          <p className="text-[11px] text-slate-500">Iniciás sesión en OpenRouter y volvés a esta página. Sin pegar claves.</p>
+        </div>
+      )}
       <p className="mt-4 rounded-lg border border-amber-300/20 bg-amber-300/[.06] p-3 text-xs leading-5 text-amber-100">
         Cada contratación cuesta {price} USDC (Solana devnet) y la paga la wallet de tus agentes{wallet ? <> (<span className="font-mono">{wallet.slice(0, 4)}…{wallet.slice(-4)}</span>)</> : " (la creamos ahora en este navegador)"}.
-        Para que el cliente pueda pagar sin tu navegador, guardamos una copia cifrada de la clave de esa wallet atada a esta conexión; se borra cuando la desconectás.
+        Para que el cliente pueda pagar sin tu navegador, guardamos una copia cifrada de la clave de esa wallet{ownModel ? " y de tu clave de OpenRouter" : ""}, solo para este cliente que aprobás:
+        se abre únicamente con el token vigente de este cliente y se borra cuando lo desconectás.
       </p>
       <ConsentForm
         fields={{

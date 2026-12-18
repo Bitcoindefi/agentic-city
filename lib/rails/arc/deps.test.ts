@@ -3,6 +3,7 @@ import { createArcAgentWallet } from "@/lib/rails/arc/agent-wallet"
 import { createArcChatRunDeps } from "@/lib/rails/arc/deps"
 import type { ArcChain } from "@/lib/rails/arc/chain"
 import type { PaidFetch } from "@/lib/orchestration/wallet"
+import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
 
 const UID = "7".repeat(32)
 const TX = `0x${"ab".repeat(32)}`
@@ -26,6 +27,21 @@ describe("Arc chat run dependencies", () => {
     const result = await deps.hire!(agent, "do it")
     expect(urls).toEqual(["https://agentic-city.test/api/x402/agents/nexus/task?network=arc"])
     expect(result).toMatchObject({ ok: true, receipt: { transaction: TX, explorerUrl: `https://explorer.testnet.arc.io/tx/${TX}` } })
+  })
+
+  it("attests the browser's owner for the Arc rail on each payment", async () => {
+    const env = { BETTER_AUTH_SECRET: "arc-deps-attestation-secret" }
+    const wallet = createArcAgentWallet(UID)
+    const seen: Array<Record<string, string>> = []
+    const paidFetch: PaidFetch = async (_input, init) => {
+      seen.push(init?.headers as Record<string, string>)
+      return Response.json({ ok: true, result: "answer", receipt: { transaction: TX } })
+    }
+    const deps = createArcChatRunDeps("https://agentic-city.test/x", { uid: UID, wallet, ownerTag: "0123456789abcdef0123" }, env, { chain: chain(BigInt(50_000)), paidFetchFor: () => paidFetch })
+    await deps.hire!(agent, "do it")
+    expect(verifyOwnerAttestation(seen[0][OWNER_HEADER], { agentId: "nexus", task: "do it", rail: "arc" }, Date.now(), env)).toEqual({ ownerTag: "0123456789abcdef0123" })
+    // Bound to the rail: the same header does not vouch for a Solana payment.
+    expect(verifyOwnerAttestation(seen[0][OWNER_HEADER], { agentId: "nexus", task: "do it", rail: "solana" }, Date.now(), env)).toBeNull()
   })
 
   it("does not pay from an Arc wallet that holds less than the price", async () => {

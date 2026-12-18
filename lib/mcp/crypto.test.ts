@@ -1,17 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { createHash } from "node:crypto"
+import { createCipheriv } from "node:crypto"
+import { serverSecrets } from "@/lib/connections/sealed-cookie"
 import {
   isCodeChallenge,
   isTokenOf,
   newDataKey,
   newToken,
-  openSeed,
-  sealSeed,
-  serverSecrets,
-  signHostedTask,
+  openGrantSecret,
+  sealGrantSecret,
   tokenHash,
   unwrapDataKey,
-  verifyHostedTask,
   verifyPkce,
   wrapDataKey,
 } from "@/lib/mcp/crypto"
@@ -77,29 +76,41 @@ describe("MCP crypto", () => {
   it("refuses to wrap without a server secret", () => {
     delete process.env.BETTER_AUTH_SECRET
     expect(() => wrapDataKey(newDataKey(), newToken("code"), GRANT, "code")).toThrow(/BETTER_AUTH_SECRET/)
-    expect(() => signHostedTask({ agentId: "a", task: "t", ownerTag: null })).toThrow(/BETTER_AUTH_SECRET/)
   })
 
   it("seals the seed bound to the grant and address", () => {
     const key = newDataKey()
     const seed = new Uint8Array(32).fill(7)
-    const sealed = sealSeed(key, seed, GRANT, "Addr1")
-    expect(Array.from(openSeed(key, sealed, GRANT, "Addr1") ?? [])).toEqual(Array.from(seed))
-    expect(openSeed(key, sealed, GRANT, "Addr2")).toBeNull()
-    expect(openSeed(newDataKey(), sealed, GRANT, "Addr1")).toBeNull()
+    const sealed = sealGrantSecret(key, seed, GRANT, "seed", "Addr1")
+    expect(Array.from(openGrantSecret(key, sealed, GRANT, "seed", "Addr1") ?? [])).toEqual(Array.from(seed))
+    expect(openGrantSecret(key, sealed, GRANT, "seed", "Addr2")).toBeNull()
+    expect(openGrantSecret(key, sealed, "e".repeat(32), "seed", "Addr1")).toBeNull()
+    expect(openGrantSecret(newDataKey(), sealed, GRANT, "seed", "Addr1")).toBeNull()
+    // A ciphertext of one label never opens as another.
+    expect(openGrantSecret(key, sealed, GRANT, "openrouter", "Addr1")).toBeNull()
+    // A "seed" that is not 32 bytes is refused even when it decrypts.
+    expect(openGrantSecret(key, sealGrantSecret(key, new Uint8Array(31), GRANT, "seed", "Addr1"), GRANT, "seed", "Addr1")).toBeNull()
   })
 
-  it("signs hosted tasks bound to agent, task, owner and time", () => {
-    const now = 1_800_000_000_000
-    const header = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: "0123456789abcdef0123" }, now)
-    expect(verifyHostedTask(header, { agentId: "researcher", task: "hola" }, now)).toEqual({ ownerTag: "0123456789abcdef0123" })
-    expect(verifyHostedTask(header, { agentId: "writer", task: "hola" }, now)).toBeNull()
-    expect(verifyHostedTask(header, { agentId: "researcher", task: "chau" }, now)).toBeNull()
-    expect(verifyHostedTask(header, { agentId: "researcher", task: "hola" }, now + 301_000)).toBeNull()
-    expect(verifyHostedTask(header.replace("0123456789abcdef0123", "1123456789abcdef0123"), { agentId: "researcher", task: "hola" }, now)).toBeNull()
-    expect(verifyHostedTask(null, { agentId: "researcher", task: "hola" }, now)).toBeNull()
-    expect(verifyHostedTask("garbage", { agentId: "researcher", task: "hola" }, now)).toBeNull()
-    const anonymous = signHostedTask({ agentId: "researcher", task: "hola", ownerTag: null }, now)
-    expect(verifyHostedTask(anonymous, { agentId: "researcher", task: "hola" }, now)).toEqual({ ownerTag: null })
+  it("opens seeds sealed in the format used before the labels existed", () => {
+    // Grants created before sealGrantSecret used AAD "seed:<grant>:<address>"; they must still open.
+    const key = newDataKey()
+    const seed = Buffer.alloc(32, 9)
+    const iv = Buffer.alloc(12, 1)
+    const cipher = createCipheriv("aes-256-gcm", key, iv)
+    cipher.setAAD(Buffer.from(`seed:${GRANT}:Addr1`, "utf8"))
+    const ct = Buffer.concat([cipher.update(seed), cipher.final()])
+    const legacy = { iv: iv.toString("base64url"), tag: cipher.getAuthTag().toString("base64url"), ct: ct.toString("base64url") }
+    expect(openGrantSecret(key, legacy, GRANT, "seed", "Addr1")?.equals(seed)).toBe(true)
+  })
+
+  it("seals the person's OpenRouter key under the grant's data key, bound to the grant", () => {
+    const key = newDataKey()
+    const sealed = sealGrantSecret(key, Buffer.from("sk-or-v1-person-key", "utf8"), GRANT, "openrouter")
+    expect(sealed.ct).not.toContain("person")
+    expect(openGrantSecret(key, sealed, GRANT, "openrouter")?.toString("utf8")).toBe("sk-or-v1-person-key")
+    expect(openGrantSecret(key, sealed, "e".repeat(32), "openrouter")).toBeNull()
+    expect(openGrantSecret(newDataKey(), sealed, GRANT, "openrouter")).toBeNull()
+    expect(openGrantSecret(key, sealed, GRANT, "seed")).toBeNull()
   })
 })

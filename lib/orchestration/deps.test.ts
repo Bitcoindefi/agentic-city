@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { createKeyPairSignerFromPrivateKeyBytes } from "@solana/kit"
 import { createAgentWallet } from "@/lib/agent-wallet/cookie"
 import { createChatRunDeps, createWalletHire, hireBaseUrl } from "@/lib/orchestration/deps"
+import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
 import type { HireAgent } from "@/lib/orchestration/wallet"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
 
@@ -36,6 +37,25 @@ describe("createWalletHire", () => {
     expect(await createWalletHire({ signer, rpc: short.rpc, paidFetch, baseUrl: "https://a.test", priceMicro: 10_000 })(agent, "x"))
       .toMatchObject({ ok: false, code: "unfunded", balanceMicro: 9_999 })
     expect(paidFetch).not.toHaveBeenCalled()
+  })
+
+  it("attests the browser's owner on each payment, so the task route binds it to that owner", async () => {
+    const env = { BETTER_AUTH_SECRET: "deps-attestation-secret" }
+    const signer = await createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(7))
+    const { rpc } = await fakeWalletRpc({ balances: { [signer.address]: BigInt(50_000) } })
+    const paidFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, result: "done", receipt: { transaction: "Sig1" } }), { status: 200 }))
+    await createWalletHire({ signer, rpc, paidFetch, baseUrl: "https://a.test", priceMicro: 10_000, ownerTag: "0123456789abcdef0123", env })(agent, "Find options")
+    const headers = (paidFetch.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>
+    expect(verifyOwnerAttestation(headers[OWNER_HEADER], { agentId: "research", task: "Find options", rail: "solana" }, Date.now(), env)).toEqual({ ownerTag: "0123456789abcdef0123" })
+    expect(headers["content-type"]).toBe("application/json")
+
+    // No owner tag, or no server secret: the hire still goes, unattested.
+    paidFetch.mockClear()
+    await createWalletHire({ signer, rpc, paidFetch, baseUrl: "https://a.test", priceMicro: 10_000, ownerTag: null, env })(agent, "x")
+    expect(((paidFetch.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>)[OWNER_HEADER]).toBeUndefined()
+    paidFetch.mockClear()
+    await createWalletHire({ signer, rpc, paidFetch, baseUrl: "https://a.test", priceMicro: 10_000, ownerTag: "0123456789abcdef0123", env: {} })(agent, "x")
+    expect(((paidFetch.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>)[OWNER_HEADER]).toBeUndefined()
   })
 
   it("still tries the payment when the balance cannot be read", async () => {
