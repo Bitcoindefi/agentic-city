@@ -157,7 +157,8 @@ export async function registerClient(store: KvStore, body: unknown, now: Date = 
     client_id_issued_at: nowSeconds(now),
   }
   if (typeof meta.client_uri === "string" && /^https:\/\//.test(meta.client_uri) && meta.client_uri.length <= 300) client.client_uri = meta.client_uri
-  await writeJson(store, KEY.client(client.client_id), client, TTL.clientSeconds)
+  // Short-lived until the client completes a code exchange (see exchangeCode).
+  await writeJson(store, KEY.client(client.client_id), client, TTL.pendingClientSeconds)
   return { ok: true, client }
 }
 
@@ -179,8 +180,13 @@ export type AuthorizeRequest = {
 
 export type AuthorizeCheck =
   | { ok: true; request: AuthorizeRequest; client: McpClient }
-  /** `redirect` is set when the error may be sent back to the client's redirect URI. */
-  | { ok: false; error: string; description: string; redirect: string | null }
+  /**
+   * Errors found before consent are always shown on this site, never redirected (`redirect` is
+   * always null): anyone can register a client with any https redirect URI, so a redirect here
+   * would turn /mcp/authorize into an open redirector that needs no click. The client's redirect
+   * URI is used only after the person presses Approve or Deny (POST /api/mcp/oauth/authorize).
+   */
+  | { ok: false; error: string; description: string; redirect: null }
 
 export function errorRedirect(redirectUri: string, error: string, description: string, state: string | null, issuer: string): string {
   const url = new URL(redirectUri)
@@ -195,24 +201,27 @@ function sameResource(a: string, b: string): boolean {
   return a.replace(/\/+$/, "") === b.replace(/\/+$/, "")
 }
 
-/** Validates an authorization request. Client and redirect URI first: until they check out, errors are shown, not redirected. */
+/**
+ * Validates an authorization request. Every error is shown to the person (redirect: null), never
+ * sent to the client's redirect URI: see AuthorizeCheck.
+ */
 export async function checkAuthorizeRequest(store: KvStore, params: URLSearchParams, origin: string): Promise<AuthorizeCheck> {
+  const fail = (error: string, description: string): AuthorizeCheck => ({ ok: false, error, description, redirect: null })
   const client = await getClient(store, params.get("client_id"))
-  if (!client) return { ok: false, error: "invalid_client", description: "Este cliente MCP no está registrado (o su registro venció). Volvé a conectarlo desde tu cliente.", redirect: null }
+  if (!client) return fail("invalid_client", "Este cliente MCP no está registrado (o su registro venció). Volvé a conectarlo desde tu cliente.")
   const redirectUri = params.get("redirect_uri") ?? (client.redirect_uris.length === 1 ? client.redirect_uris[0] : "")
   if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
-    return { ok: false, error: "invalid_request", description: "La dirección de retorno no coincide con la que registró el cliente.", redirect: null }
+    return fail("invalid_request", "La dirección de retorno no coincide con la que registró el cliente.")
   }
   const state = params.get("state")
-  const fail = (error: string, description: string): AuthorizeCheck => ({ ok: false, error, description, redirect: errorRedirect(redirectUri, error, description, state, origin) })
-  if (params.get("response_type") !== "code") return fail("unsupported_response_type", "Only response_type=code is supported.")
+  if (params.get("response_type") !== "code") return fail("unsupported_response_type", "El cliente pidió un tipo de respuesta que no existe acá (solo response_type=code).")
   const challenge = params.get("code_challenge")
-  if (!isCodeChallenge(challenge)) return fail("invalid_request", "PKCE is required: send a code_challenge (S256).")
-  if (params.get("code_challenge_method") !== "S256") return fail("invalid_request", "Only code_challenge_method=S256 is supported.")
+  if (!isCodeChallenge(challenge)) return fail("invalid_request", "El cliente no mandó PKCE (code_challenge S256), que es obligatorio.")
+  if (params.get("code_challenge_method") !== "S256") return fail("invalid_request", "El cliente pidió un método PKCE que no aceptamos (solo S256).")
   const scopes = parseScopes(params.get("scope"))
-  if (!scopes) return fail("invalid_scope", "None of the requested scopes exist here.")
+  if (!scopes) return fail("invalid_scope", "Ninguno de los permisos que pidió el cliente existe acá.")
   const resource = params.get("resource") ?? resourceUrl(origin)
-  if (!sameResource(resource, resourceUrl(origin))) return fail("invalid_target", "This server only issues tokens for its own MCP endpoint.")
+  if (!sameResource(resource, resourceUrl(origin))) return fail("invalid_target", "El cliente pidió acceso a otro servidor: este solo da permisos para su propio MCP.")
   return { ok: true, client, request: { clientId: client.client_id, redirectUri, state, codeChallenge: challenge, scopes, resource: resourceUrl(origin) } }
 }
 
@@ -404,6 +413,9 @@ export async function exchangeCode(
   const active: Grant = { ...grant, active: true, refreshedAt: now.toISOString() }
   await writeJson(store, KEY.grant(grant.id), active, TTL.grantSeconds)
   await addToIndex(store, grant.uid, grant.id)
+  // A client that completed an exchange is in real use: its registration now keeps the long TTL.
+  const client = await getClient(store, record.clientId)
+  if (client) await writeJson(store, KEY.client(client.client_id), client, TTL.clientSeconds)
   try {
     return await issueTokens(store, active, dataKey, record.scopes, record.resource, now)
   } finally {
@@ -413,10 +425,16 @@ export async function exchangeCode(
 
 export async function refreshTokens(
   store: KvStore,
-  input: { refreshToken: unknown; clientId: unknown; scope?: unknown },
+  input: { refreshToken: unknown; clientId: unknown; scope?: unknown; resource?: unknown },
+  origin: string,
   now: Date = new Date(),
 ): Promise<TokenResponse | OAuthError> {
   if (!isTokenOf("refresh", input.refreshToken)) return oauthError("invalid_grant", "The refresh token is not valid.")
+  // RFC 8707: a resource on refresh must name this server's MCP endpoint. Checked before the
+  // token is consumed, so a client that sent the wrong one can retry with the same token.
+  if (typeof input.resource === "string" && !sameResource(input.resource, resourceUrl(origin))) {
+    return oauthError("invalid_target", "This server only issues tokens for its own MCP endpoint.")
+  }
   const token = input.refreshToken
   const hash = tokenHash(token)
   const reused = await store.get(KEY.refreshUsed(hash))

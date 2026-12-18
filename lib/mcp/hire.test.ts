@@ -189,7 +189,7 @@ describe("hiring over MCP", () => {
 
   it("an empty wallet gets the funding link and nothing is reserved", async () => {
     await setup({ balance: BigInt(5_000) })
-    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining(`${ORIGIN}/mcp`) })
+    expect(await hireOverMcp(deps, auth, { agentId: "researcher", task: "uno" })).toMatchObject({ ok: false, message: expect.stringContaining(`${ORIGIN}/connect#contratar`) })
     expect(paidFetch).not.toHaveBeenCalled()
     expect(await spentToday(store, grantLedger(auth.grant.id))).toBe(0)
     expect(await spentToday(store, UID)).toBe(0)
@@ -300,7 +300,7 @@ describe("hiring over MCP", () => {
       priceUsdc: "0.01",
       spentToday: { thisClientUsdc: "0.01", agentsWalletUsdc: "0.01" },
       caps: { thisClientPerDayUsdc: "0.02", agentsWalletPerDayUsdc: "0.5", hardPerDayUsdc: "2" },
-      fundUrl: `${ORIGIN}/mcp`,
+      fundUrl: `${ORIGIN}/connect#contratar`,
       explorerUrl: `https://explorer.solana.com/address/${wallet.address}?cluster=devnet`,
       model: "openrouter",
     })

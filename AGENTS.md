@@ -260,6 +260,14 @@ and its OAuth endpoints share an `mcp:<ip>` bucket, and the public door (`isPubl
 the middleware bucket and limits each IP itself (120 a minute, JSON-RPC 429 with CORS). Only
 `/api/mcp` is an OAuth protected resource; the public door never answers 401.
 
+Pages for people: `/connect` (`app/connect/page.tsx`) is the only one. It has the setup for both
+doors and, in its `#contratar` section, the connected clients and the agents' wallet
+(`components/mcp/connected-clients.tsx`). `/mcp` is a permanent redirect there; link to
+`CONNECT_PATH` / `CONNECT_HIRE_SECTION_PATH` from `lib/mcp/config.ts`. The OAuth pages stay at
+`/mcp/authorize` (consent) and `/mcp/approve` (a hire over the cap). `checkAuthorizeRequest`
+never redirects: every error before consent is shown on the page, and the client's redirect URI
+is used only by the POST after Approve or Deny.
+
 The Claude plugin lives in `claude-plugin/` (its `.mcp.json` declares the public door) and its
 marketplace in `.claude-plugin/marketplace.json`.
 

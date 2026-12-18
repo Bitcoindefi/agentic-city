@@ -10,6 +10,7 @@ export const dynamic = "force-dynamic"
 export async function POST(req: Request): Promise<Response> {
   const params = await readParams(req)
   const store = getKvStore()
+  const origin = publicOrigin(req.url)
   try {
     if (params.grant_type === "authorization_code") {
       const result = await exchangeCode(store, {
@@ -18,11 +19,11 @@ export async function POST(req: Request): Promise<Response> {
         redirectUri: params.redirect_uri,
         clientId: params.client_id,
         resource: params.resource,
-      }, publicOrigin(req.url))
+      }, origin)
       return result.ok ? oauthJson(result.body) : oauthFailure(result)
     }
     if (params.grant_type === "refresh_token") {
-      const result = await refreshTokens(store, { refreshToken: params.refresh_token, clientId: params.client_id, scope: params.scope })
+      const result = await refreshTokens(store, { refreshToken: params.refresh_token, clientId: params.client_id, scope: params.scope, resource: params.resource }, origin)
       return result.ok ? oauthJson(result.body) : oauthFailure(result)
     }
     return oauthJson({ error: "unsupported_grant_type", error_description: "Use authorization_code or refresh_token." }, 400)

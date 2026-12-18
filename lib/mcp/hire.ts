@@ -2,7 +2,7 @@ import { createKeyPairSignerFromPrivateKeyBytes, type KeyPairSigner } from "@sol
 import { getUsdcBalance, type WalletRpc } from "@/lib/agent-wallet/chain"
 import { takeLimits } from "@/lib/agent-wallet/limits"
 import { createApproval, releaseApproval, redeemApproval, type ApprovalReason } from "@/lib/mcp/approvals"
-import { DEFAULT_HOSTED_MAX_HIRES_PER_DAY, HIRES_PER_GRANT_PER_MINUTE, SCOPES } from "@/lib/mcp/config"
+import { CONNECT_HIRE_SECTION_PATH, CONNECT_PATH, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, HIRES_PER_GRANT_PER_MINUTE, SCOPES } from "@/lib/mcp/config"
 import { openGrantOpenRouterKey, openGrantSeed, type AuthenticatedGrant } from "@/lib/mcp/oauth"
 import { agentModel, findAgent, rosterFor, type McpAgent } from "@/lib/mcp/roster"
 import { LEDGER_STEP_MICRO, microToUsdc, releaseDaily, reserveDaily, spentToday, type OrchestratorCaps, type Reservation } from "@/lib/orchestration/budget"
@@ -63,12 +63,13 @@ export function approveUrl(origin: string, approvalId: string): string {
   return `${origin}/mcp/approve?id=${approvalId}`
 }
 
+/** Where the person funds the agents' wallet and sees their connected clients: the hire section of /connect. */
 export function walletPageUrl(origin: string): string {
-  return `${origin}/mcp`
+  return `${origin}${CONNECT_HIRE_SECTION_PATH}`
 }
 
 export function connectPageUrl(origin: string): string {
-  return `${origin}/connect`
+  return `${origin}${CONNECT_PATH}`
 }
 
 /** The answer when a grant has no model to hire with. */

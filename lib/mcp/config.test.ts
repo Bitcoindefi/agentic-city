@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { authorizationServerMetadata, clampGrantCap, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
+import { authorizationServerMetadata, clampGrantCap, CONNECT_HIRE_SECTION_PATH, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
+import { errorRedirect, successRedirect } from "@/lib/mcp/oauth"
 import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, findAgent, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
 
 describe("MCP config", () => {
@@ -32,6 +33,18 @@ describe("MCP config", () => {
     expect(publicOrigin("http://internal/api/mcp", { MCP_PUBLIC_ORIGIN: "https://x.example/path" })).toBe("http://internal")
     expect(protectedResourceMetadata("https://a.test").resource).toBe("https://a.test/api/mcp")
     expect(authorizationServerMetadata("https://a.test").grant_types_supported).toEqual(["authorization_code", "refresh_token"])
+  })
+
+  it("points the metadata documentation at /connect and advertises iss on redirects", () => {
+    // There is no /docs page: /connect is the human page for both doors.
+    expect(protectedResourceMetadata("https://a.test").resource_documentation).toBe("https://a.test/connect")
+    const as = authorizationServerMetadata("https://a.test")
+    expect(as.service_documentation).toBe("https://a.test/connect")
+    // successRedirect and errorRedirect (the only redirects, after Approve or Deny) both set iss.
+    expect(as.authorization_response_iss_parameter_supported).toBe(true)
+    expect(new URL(successRedirect("http://localhost:1/cb", "code", "s", "https://a.test")).searchParams.get("iss")).toBe("https://a.test")
+    expect(new URL(errorRedirect("http://localhost:1/cb", "access_denied", "no", "s", "https://a.test")).searchParams.get("iss")).toBe("https://a.test")
+    expect(CONNECT_HIRE_SECTION_PATH).toBe("/connect#contratar")
   })
 })
 

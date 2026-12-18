@@ -45,9 +45,12 @@ export async function POST(req: Request): Promise<Response> {
   } catch {
     return page("No pudimos verificar el pedido en este momento. Probá de nuevo.", 503)
   }
-  if (!check.ok) return check.redirect ? redirect(check.redirect) : page(check.description, 400)
+  // A request that fails the checks never reached the Approve/Deny form, so its error is shown here
+  // and never sent to the client's redirect URI (see AuthorizeCheck in lib/mcp/oauth.ts).
+  if (!check.ok) return page(check.description, 400)
   const { request, client } = check
 
+  // From here on the person pressed Approve or Deny: only now may we go back to the client.
   if (form.decision !== "approve") {
     return redirect(errorRedirect(request.redirectUri, "access_denied", "The person denied access.", request.state, origin))
   }

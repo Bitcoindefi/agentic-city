@@ -11,13 +11,13 @@ import { AgentIdentityRow, ReviewAfterPayment } from "./agent-identity"
 import { ConnectButton, DisconnectButton, WALLET_CHAIN, supportsDevnetSigning } from "./wallet-connect"
 import { friendlyProviderError } from "@/lib/ai/friendly-error"
 import { isExpectedAgentPayment, type TreasuryKeys } from "@/lib/solana/client-guards"
+import { CONNECTIONS_STORAGE_KEY } from "@/lib/connections/storage-key"
 
 // Pay an agent per task with x402 on Solana devnet. The wallet signs a USDC transfer;
 // the facilitator pays the network fee, so the user needs devnet USDC but no SOL.
 
 const DEVNET_CAIP2 = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
 const RPC_URL = process.env.NEXT_PUBLIC_SOLANA_RPC || "https://api.devnet.solana.com"
-const CONNECTIONS_STORAGE_KEY = "agentic-city:connections:v1"
 const CONNECTIONS_UPDATED_EVENT = "agentic-city:connections-updated"
 
 type ProviderConnection = { id: string; provider: string; name: string; model: string; apiKey: string; auth?: "oauth" }

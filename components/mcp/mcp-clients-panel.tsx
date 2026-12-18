@@ -4,7 +4,8 @@ import { useCallback, useEffect, useState } from "react"
 import { Check, Copy, Plug, Unplug } from "lucide-react"
 
 // "Conectar Claude Code / Cursor" and "Clientes MCP conectados": how to point an MCP client at
-// this server, and the clients this browser approved, each one revocable.
+// this server, and the clients this browser approved, each one revocable. On /connect the setup
+// steps are already on the page, so it shows only the list (showSetup false).
 
 type ConnectedClient = { id: string; clientName: string; redirectHost: string; scopes: string[]; capUsdc: string; ownModel?: boolean; createdAt: string; lastRefreshAt: string }
 
@@ -32,7 +33,7 @@ function CopyLine({ label, value }: { label: string; value: string }) {
   )
 }
 
-export function McpClientsPanel() {
+export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   const [origin, setOrigin] = useState("https://agentic-city.vercel.app")
   const [clients, setClients] = useState<ConnectedClient[] | null>(null)
   const [error, setError] = useState("")
@@ -74,21 +75,25 @@ export function McpClientsPanel() {
 
   return (
     <section className="rounded-lg border border-cyan-300/20 bg-cyan-300/[.035] p-3">
-      <div className="flex items-center gap-3">
-        <div className="rounded-xl border border-cyan-300/20 bg-cyan-300/10 p-2.5 text-cyan-200"><Plug className="h-4 w-4" /></div>
-        <div className="min-w-0">
-          <p className="text-[9px] uppercase tracking-[.28em] text-slate-500">MCP · sin API keys</p>
-          <h3 className="mt-1 font-pixel text-sm uppercase text-slate-100">Conectar Claude Code / Cursor</h3>
-        </div>
-      </div>
-      <p className="mt-2 text-[11px] leading-5 text-slate-400">
-        La primera vez, tu cliente MCP abre una página de aprobación (/mcp/authorize) en este navegador para que apruebes la conexión (con sus cookies, sin cuenta). Después puede contratar a tus agentes pagando con la wallet de tus agentes, dentro del tope diario que elijas.
-      </p>
-      <CopyLine label="Claude Code" value={`claude mcp add --transport http agentic-city ${url}`} />
-      <CopyLine label="Cursor (~/.cursor/mcp.json)" value={cursor} />
-      <CopyLine label="Claude Desktop (Ajustes > Conectores > Agregar conector personalizado)" value={url} />
+      {showSetup ? (
+        <>
+          <div className="flex items-center gap-3">
+            <div className="rounded-xl border border-cyan-300/20 bg-cyan-300/10 p-2.5 text-cyan-200"><Plug className="h-4 w-4" /></div>
+            <div className="min-w-0">
+              <p className="text-[9px] uppercase tracking-[.28em] text-slate-500">MCP · sin API keys</p>
+              <h3 className="mt-1 font-pixel text-sm uppercase text-slate-100">Conectar Claude Code / Cursor</h3>
+            </div>
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-slate-400">
+            La primera vez, tu cliente MCP abre en este navegador la página de autorización (/mcp/authorize), donde aprobás la conexión con tus cookies, sin cuenta, y elegís un tope diario. Después puede contratar a tus agentes pagando con la wallet de tus agentes dentro de ese tope; si una contratación lo pasa, te llega un link a la página de aprobación (/mcp/approve) para aprobar esa sola contratación.
+          </p>
+          <CopyLine label="Claude Code" value={`claude mcp add --transport http agentic-city ${url}`} />
+          <CopyLine label="Cursor (~/.cursor/mcp.json)" value={cursor} />
+          <CopyLine label="Claude Desktop (Ajustes > Conectores > Agregar conector personalizado)" value={url} />
+        </>
+      ) : null}
 
-      <h4 className="mt-4 text-[10px] uppercase tracking-[.2em] text-slate-400">Clientes MCP conectados</h4>
+      <h4 className={`${showSetup ? "mt-4" : ""} text-[10px] uppercase tracking-[.2em] text-slate-400`}>Clientes MCP conectados</h4>
       {clients === null && !error ? <p className="mt-2 text-xs text-slate-500">Cargando…</p> : null}
       {clients && clients.length === 0 ? <p className="mt-2 text-xs text-slate-500">Ninguno todavía.</p> : null}
       <ul className="mt-2 space-y-2">

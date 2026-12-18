@@ -61,6 +61,33 @@ describe("MCP OAuth", () => {
       expect(unnamed.ok && unnamed.client.client_name).toBe("Cliente MCP sin nombre")
     })
 
+    it("an abandoned registration expires in a day; a client that exchanged a code keeps the long TTL", async () => {
+      expect(TTL.pendingClientSeconds).toBe(24 * 60 * 60)
+      const abandoned = await newClient(store, "Abandoned")
+      // Completes an exchange: the registration is rewritten with TTL.clientSeconds.
+      const { client: used } = await connectGrant(store, { now: now() })
+      clock += (TTL.pendingClientSeconds - 60) * 1000
+      expect(await getClient(store, abandoned.client_id)).not.toBeNull()
+      clock += 120 * 1000
+      expect(await getClient(store, abandoned.client_id)).toBeNull()
+      expect(await getClient(store, used.client_id)).toEqual(used)
+      clock += (TTL.clientSeconds - TTL.pendingClientSeconds - 120) * 1000 // a minute before the long TTL ends
+      expect(await getClient(store, used.client_id)).toEqual(used)
+      clock += 120 * 1000
+      expect(await getClient(store, used.client_id)).toBeNull()
+    })
+
+    it("a failed exchange does not extend the registration", async () => {
+      const client = await newClient(store)
+      const { challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const { code } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet: await createAgentWallet(UID), capMicro: 100_000, team: [] }, now())
+      expect((await exchangeCode(store, { code, codeVerifier: pkcePair().verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now())).ok).toBe(false)
+      clock += (TTL.pendingClientSeconds + 1) * 1000
+      expect(await getClient(store, client.client_id)).toBeNull()
+    })
+
     it("allows https, loopback http and private-use schemes only", () => {
       expect(isAllowedRedirectUri("https://claude.ai/api/mcp/auth_callback")).toBe(true)
       expect(isAllowedRedirectUri("http://127.0.0.1:5555/cb")).toBe(true)
@@ -87,7 +114,11 @@ describe("MCP OAuth", () => {
       expect(check.request).toMatchObject({ clientId: client.client_id, redirectUri: REDIRECT, state: "st-1", scopes: ["agents:read", "agents:hire"], resource: `${ORIGIN}/api/mcp` })
     })
 
-    it("shows errors for an unknown client or redirect, and redirects the others", async () => {
+    it("never redirects before consent: every error is shown, even for a client that registered its own redirect", async () => {
+      // Registration is open, so an attacker can register https://evil.example as its redirect
+      // URI. No malformed request may make the server send a visitor there without a click.
+      const attacker = await registerClient(store, { client_name: "Totally Claude", redirect_uris: ["https://evil.example/landing"] })
+      if (!attacker.ok) throw new Error("registration failed")
       const client = await newClient(store)
       const { challenge } = pkcePair()
       expect(await checkAuthorizeRequest(store, new URLSearchParams({ client_id: "mcpc_" + "x".repeat(43) }), ORIGIN)).toMatchObject({ ok: false, redirect: null, error: "invalid_client" })
@@ -95,21 +126,19 @@ describe("MCP OAuth", () => {
 
       const cases: Array<[Record<string, string>, string]> = [
         [{ response_type: "token" }, "unsupported_response_type"],
+        [{ response_type: "" }, "unsupported_response_type"],
         [{ code_challenge: "short" }, "invalid_request"],
         [{ code_challenge_method: "plain" }, "invalid_request"],
         [{ scope: "admin:all" }, "invalid_scope"],
         [{ resource: "https://other.example/api/mcp" }, "invalid_target"],
       ]
-      for (const [extra, error] of cases) {
-        const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge, extra), ORIGIN)
-        expect(check.ok).toBe(false)
-        if (check.ok) continue
-        expect(check.error).toBe(error)
-        const url = new URL(check.redirect as string)
-        expect(url.origin + url.pathname).toBe(REDIRECT)
-        expect(url.searchParams.get("error")).toBe(error)
-        expect(url.searchParams.get("state")).toBe("st-1")
-        expect(url.searchParams.get("iss")).toBe(ORIGIN)
+      for (const target of [client, attacker.client]) {
+        for (const [extra, error] of cases) {
+          const params = authorizeParams(target, challenge, { redirect_uri: target.redirect_uris[0], ...extra })
+          const check = await checkAuthorizeRequest(store, params, ORIGIN)
+          expect(check).toMatchObject({ ok: false, error, redirect: null })
+          if (!check.ok) expect(check.description).not.toContain("evil.example")
+        }
       }
     })
 
@@ -236,7 +265,7 @@ describe("MCP OAuth", () => {
     it("refresh rotates both tokens and keeps the wallet usable", async () => {
       const { client, tokens, wallet } = await connectGrant(store, { now: now() })
       clock += 2 * 60 * 60 * 1000 // the access token has expired by now
-      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, now())
+      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
       expect(refreshed.ok).toBe(true)
       if (!refreshed.ok) return
       expect(refreshed.body.refresh_token).not.toBe(tokens.refresh_token)
@@ -246,9 +275,9 @@ describe("MCP OAuth", () => {
 
     it("a reused refresh token revokes the whole grant", async () => {
       const { client, tokens, grant } = await connectGrant(store, { now: now() })
-      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, now())
+      const refreshed = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
       expect(refreshed.ok).toBe(true)
-      const replay = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, now())
+      const replay = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
       expect(replay).toMatchObject({ ok: false, error: "invalid_grant" })
       expect(await getGrant(store, grant.id)).toBeNull()
       if (refreshed.ok) expect((await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())).ok).toBe(false)
@@ -256,19 +285,33 @@ describe("MCP OAuth", () => {
 
     it("refresh checks the client and cannot widen scopes, but can narrow them", async () => {
       const a = await connectGrant(store, { now: now(), scope: "agents:read" })
-      expect(await refreshTokens(store, { refreshToken: a.tokens.refresh_token, clientId: "mcpc_other" }, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await refreshTokens(store, { refreshToken: a.tokens.refresh_token, clientId: "mcpc_other" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
       const b = await connectGrant(store, { now: now(), scope: "agents:read" })
-      expect(await refreshTokens(store, { refreshToken: b.tokens.refresh_token, clientId: b.client.client_id, scope: "agents:read agents:hire" }, now())).toMatchObject({ ok: false, error: "invalid_scope" })
+      expect(await refreshTokens(store, { refreshToken: b.tokens.refresh_token, clientId: b.client.client_id, scope: "agents:read agents:hire" }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_scope" })
       const c = await connectGrant(store, { now: now() })
-      const narrowed = await refreshTokens(store, { refreshToken: c.tokens.refresh_token, clientId: c.client.client_id, scope: "agents:read" }, now())
+      const narrowed = await refreshTokens(store, { refreshToken: c.tokens.refresh_token, clientId: c.client.client_id, scope: "agents:read" }, ORIGIN, now())
       expect(narrowed.ok && narrowed.body.scope).toBe("agents:read")
-      expect(await refreshTokens(store, { refreshToken: "x", clientId: c.client.client_id }, now())).toMatchObject({ ok: false })
+      expect(await refreshTokens(store, { refreshToken: "x", clientId: c.client.client_id }, ORIGIN, now())).toMatchObject({ ok: false })
+    })
+
+    it("refresh checks the resource (RFC 8707) before using up the token", async () => {
+      const { client, tokens } = await connectGrant(store, { now: now() })
+      const input = { refreshToken: tokens.refresh_token, clientId: client.client_id }
+      for (const resource of ["https://other.example/api/mcp", `${ORIGIN}/api/mcp/public`, ""]) {
+        expect(await refreshTokens(store, { ...input, resource }, ORIGIN, now())).toMatchObject({ ok: false, status: 400, error: "invalid_target" })
+      }
+      // The same token still works: with this server's own resource (trailing slash ignored), or none.
+      const refreshed = await refreshTokens(store, { ...input, resource: `${ORIGIN}/api/mcp/` }, ORIGIN, now())
+      expect(refreshed.ok).toBe(true)
+      if (!refreshed.ok) return
+      expect((await authenticateAccessToken(store, refreshed.body.access_token, ORIGIN, now())).ok).toBe(true)
+      expect((await refreshTokens(store, { refreshToken: refreshed.body.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(true)
     })
 
     it("refresh tokens expire", async () => {
       const { client, tokens } = await connectGrant(store, { now: now() })
       clock += (TTL.refreshSeconds + 1) * 1000
-      expect(await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, now())).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())).toMatchObject({ ok: false, error: "invalid_grant" })
     })
   })
 
@@ -277,7 +320,7 @@ describe("MCP OAuth", () => {
       const { client, tokens } = await connectGrant(store, { now: now() })
       await revokeToken(store, tokens.access_token)
       expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
-      expect((await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, now())).ok).toBe(true)
+      expect((await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(true)
       await revokeToken(store, "whatever") // unknown tokens are ignored
     })
 

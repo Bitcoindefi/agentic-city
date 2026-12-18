@@ -85,14 +85,20 @@ already includes the five city tools, so one connector is enough.
 hires them, paying each task with x402 (0.01 USDC on Solana devnet) from your agents' wallet. It
 connects by login, with no API keys: the first call opens `/mcp/authorize` in your browser, your
 cookies say who you are (no account needed) and you choose how much it may spend per day.
-Connected clients are listed, and can be disconnected, in the Wallet tab or at `/mcp`.
+Connected clients are listed, and can be disconnected, in the Wallet tab or at `/connect` (the one
+page for people: setup for both doors, connected clients and the agents' wallet; `/mcp` redirects
+there).
 
 - **Authorization** follows the MCP authorization spec (OAuth 2.1): metadata at
   `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, dynamic
-  client registration (RFC 7591), authorization code with mandatory PKCE S256, 1-hour access
-  tokens and 30-day rotating refresh tokens (reusing one revokes the connection), and revocation
-  (RFC 7009). Tokens are stored in Redis only as hashes. Only `/api/mcp` is a protected resource:
-  the public door never answers 401 and no metadata names it.
+  client registration (RFC 7591; a registration that never completes a code exchange expires
+  after 24 hours), authorization code with mandatory PKCE S256, 1-hour access tokens and 30-day
+  rotating refresh tokens (reusing one revokes the connection; a `resource` other than `/api/mcp`
+  gets `invalid_target`, RFC 8707), `iss` on every redirect (RFC 9207), and revocation
+  (RFC 7009). An invalid authorization request is shown on `/mcp/authorize` and never redirected:
+  the client's redirect URI is used only after you press Approve or Deny. Tokens are stored in
+  Redis only as hashes. Only `/api/mcp` is a protected resource: the public door never answers
+  401 and no metadata names it.
 - **Paying without your browser.** On approval, an encrypted copy (AES-256-GCM) of your agents'
   wallet key is stored in Redis, only for that approved client (and only for a Solana devnet
   wallet). The data key that opens it is wrapped with a key derived (HKDF) from the server secret

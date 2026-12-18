@@ -15,6 +15,15 @@ export const MCP_PATH = "/api/mcp"
 export const PUBLIC_MCP_PATH = "/api/mcp/public"
 export const MCP_SERVER_NAME = "agentic-city"
 
+/**
+ * The one page for people: setup for both doors, the connected clients and the agents' wallet.
+ * /mcp redirects here; the OAuth pages stay at /mcp/authorize and /mcp/approve.
+ */
+export const CONNECT_PATH = "/connect"
+/** Anchor of the hire section of /connect (connected clients and the wallet that pays). */
+export const CONNECT_HIRE_SECTION_ID = "contratar"
+export const CONNECT_HIRE_SECTION_PATH = `${CONNECT_PATH}#${CONNECT_HIRE_SECTION_ID}`
+
 export const SCOPES = {
   read: "agents:read",
   hire: "agents:hire",
@@ -33,6 +42,11 @@ export const TTL = {
   accessSeconds: 60 * 60,
   refreshSeconds: 30 * 24 * 60 * 60,
   grantSeconds: 30 * 24 * 60 * 60,
+  /**
+   * A freshly registered client (RFC 7591 registration is open to anyone) lives a day; it gets
+   * clientSeconds once it completes a code exchange. Abandoned registrations do not pile up.
+   */
+  pendingClientSeconds: 24 * 60 * 60,
   clientSeconds: 180 * 24 * 60 * 60,
   approvalSeconds: 15 * 60,
 } as const
@@ -97,8 +111,13 @@ export function protectedResourceMetadata(origin: string) {
     scopes_supported: ALL_SCOPES,
     bearer_methods_supported: ["header"],
     resource_name: "Agentic City",
-    resource_documentation: `${origin}/docs`,
+    resource_documentation: documentationUrl(origin),
   }
+}
+
+/** The human page that explains both MCP doors and lists the connected clients. */
+export function documentationUrl(origin: string): string {
+  return `${origin}${CONNECT_PATH}`
 }
 
 /** RFC 8414 authorization server metadata. Public clients only, PKCE S256 required. */
@@ -116,7 +135,9 @@ export function authorizationServerMetadata(origin: string) {
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
     scopes_supported: ALL_SCOPES,
-    service_documentation: `${origin}/docs`,
+    service_documentation: documentationUrl(origin),
+    // RFC 9207: every redirect back to the client (code, access_denied) carries iss.
+    authorization_response_iss_parameter_supported: true,
   }
 }
 

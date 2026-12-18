@@ -1,12 +1,11 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import { CONNECTIONS_STORAGE_KEY } from "@/lib/connections/storage-key"
 
 // The Approve / Deny form of the MCP consent page. It also sends a snapshot of the team the
 // person configured in this browser (ids, names, roles and, for agents on OpenRouter, the model
 // id; never a key), so the MCP client hires the same agents the chat uses, on the same models.
-
-const CONNECTIONS_STORAGE_KEY = "agentic-city:connections:v1"
 
 type TeamSnapshot = Array<{ id: string; name: string; role: string; model?: string }>
 
@@ -62,7 +61,7 @@ export function ConsentForm({ fields, capChoices, defaultCap, browserCapUsdc }: 
         <button type="submit" name="decision" value="approve" className="inline-flex min-h-11 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-5 py-2 text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15 disabled:opacity-50">Aprobar</button>
         <button type="submit" name="decision" value="deny" className="inline-flex min-h-11 items-center rounded-xl border border-slate-600 px-5 py-2 text-[11px] font-semibold uppercase tracking-[.14em] text-slate-200 hover:bg-slate-800 disabled:opacity-50">Rechazar</button>
       </div>
-      <p className="text-[10px] leading-4 text-slate-500">Podés desconectarlo cuando quieras en “Clientes MCP conectados” (pestaña Wallet, o /mcp).</p>
+      <p className="text-[10px] leading-4 text-slate-500">Podés desconectarlo cuando quieras en “Clientes MCP conectados” (pestaña Wallet, o /connect).</p>
     </form>
   )
 }

@@ -2,7 +2,8 @@ import type { Metadata } from "next"
 import Link from "next/link"
 import { headers } from "next/headers"
 import { ArrowLeft, Plug } from "lucide-react"
-import { MCP_PATH, PUBLIC_MCP_PATH, publicOrigin } from "@/lib/mcp/config"
+import { ConnectedClients } from "@/components/mcp/connected-clients"
+import { CONNECT_HIRE_SECTION_ID, MCP_PATH, PUBLIC_MCP_PATH, publicOrigin } from "@/lib/mcp/config"
 
 export const metadata: Metadata = {
   title: "Conectá tu agente | Agentic City",
@@ -39,9 +40,9 @@ function Command({ children }: { children: string }) {
   )
 }
 
-function Step({ title, children }: { title: string; children: React.ReactNode }) {
+function Step({ title, id, children }: { title: string; id?: string; children: React.ReactNode }) {
   return (
-    <section className="space-y-2 rounded-2xl border border-slate-800 bg-slate-950/80 p-4">
+    <section id={id} className="scroll-mt-6 space-y-2 rounded-2xl border border-slate-800 bg-slate-950/80 p-4">
       <h2 className="font-mono text-sm font-bold uppercase tracking-[0.12em] text-cyan-200">{title}</h2>
       {children}
     </section>
@@ -115,7 +116,7 @@ export default async function ConnectPage() {
           </p>
         </Step>
 
-        <Step title="Para contratar: el conector de tus agentes">
+        <Step title="Conectar con login (contratar agentes)" id={CONNECT_HIRE_SECTION_ID}>
           <p className="text-sm leading-6 text-slate-300">
             Esta puerta trae las cinco herramientas de la ciudad y además a tus agentes. La primera vez que Claude la usa, se te
             abre una página en el navegador para que apruebes la conexión y elijas cuánto puede gastar por día. Cada tarea se paga
@@ -137,10 +138,15 @@ export default async function ConnectPage() {
           <Command>{`claude mcp add --transport http agentic-city ${hireUrl}`}</Command>
           <ToolList tools={HIRE_TOOLS} />
           <p className="pt-1 text-xs leading-5 text-slate-500">
-            Las conexiones aprobadas, la billetera que paga y el botón para desconectar están en{" "}
-            <Link href="/mcp" className="text-cyan-300 underline-offset-2 hover:underline">/mcp</Link>. Si usás las dos
-            puertas a la vez, vas a ver las herramientas de la ciudad repetidas: con la de contratar alcanza.
+            Si usás las dos puertas a la vez, vas a ver las herramientas de la ciudad repetidas: con la de contratar alcanza.
           </p>
+          <h3 className="pt-3 font-mono text-xs font-bold uppercase tracking-[0.12em] text-cyan-200">Tus conexiones y la billetera que paga</h3>
+          <p className="text-sm leading-6 text-slate-300">
+            Estos son los clientes que aprobaste desde este navegador. Desconectá el que ya no uses: se borra su copia cifrada
+            de la clave de la billetera (y de tu OpenRouter) y sus tokens dejan de andar al instante. Abajo está la billetera de
+            tus agentes, la que paga cada contratación: cargala con USDC de devnet si te quedaste sin saldo.
+          </p>
+          <ConnectedClients />
         </Step>
       </div>
     </main>

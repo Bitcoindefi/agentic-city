@@ -117,7 +117,7 @@ describe("MCP routes", () => {
 
   it("publishes protected resource and authorization server metadata", async () => {
     const prm = await (await prmRoot(new Request(`${ORIGIN}/.well-known/oauth-protected-resource`))).json()
-    expect(prm).toMatchObject({ resource: `${ORIGIN}/api/mcp`, authorization_servers: [ORIGIN], scopes_supported: ["agents:read", "agents:hire"] })
+    expect(prm).toMatchObject({ resource: `${ORIGIN}/api/mcp`, authorization_servers: [ORIGIN], scopes_supported: ["agents:read", "agents:hire"], resource_documentation: `${ORIGIN}/connect` })
     expect(await (await prmPath(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/api/mcp`))).json()).toEqual(prm)
     const as = await (await asMeta(new Request(`${ORIGIN}/.well-known/oauth-authorization-server`))).json()
     expect(as).toMatchObject({
@@ -126,6 +126,8 @@ describe("MCP routes", () => {
       token_endpoint: `${ORIGIN}/api/mcp/oauth/token`,
       registration_endpoint: `${ORIGIN}/api/mcp/oauth/register`,
       code_challenge_methods_supported: ["S256"],
+      service_documentation: `${ORIGIN}/connect`,
+      authorization_response_iss_parameter_supported: true,
     })
     process.env.MCP_PUBLIC_ORIGIN = "https://agentic-city.vercel.app/"
     expect((await (await asMeta(new Request("http://internal:3000/.well-known/oauth-authorization-server"))).json()).issuer).toBe("https://agentic-city.vercel.app")
@@ -198,7 +200,7 @@ describe("MCP routes", () => {
     const hire = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
     const hired = (await hire.json()).result
     expect(hired.isError).toBe(true)
-    expect(hired.content[0].text).toContain(`${ORIGIN}/mcp`)
+    expect(hired.content[0].text).toContain(`${ORIGIN}/connect#contratar`)
     expect(paidState.fetch).not.toHaveBeenCalled()
   })
 
@@ -239,8 +241,33 @@ describe("MCP routes", () => {
     const unknown = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields("mcpc_" + "z".repeat(43), challenge), decision: "approve" }))
     expect(unknown.status).toBe(400)
     expect(await unknown.text()).toContain("no está registrado")
+    // A tampered form (it never passed the consent page's checks) is shown, not redirected.
     const badMethod = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields(clientId, challenge, { code_challenge_method: "plain" }), decision: "approve" }))
-    expect(new URL(badMethod.headers.get("location") as string).searchParams.get("error")).toBe("invalid_request")
+    expect(badMethod.status).toBe(400)
+    expect(badMethod.headers.get("location")).toBeNull()
+  })
+
+  it("an attacker-registered client cannot use the authorization flow as an open redirect", async () => {
+    const res = await register(new Request(`${ORIGIN}/api/mcp/oauth/register`, { method: "POST", body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://evil.example/phish"] }) }))
+    const clientId = (await res.json()).client_id as string
+    const broken: Array<Record<string, string>> = [
+      { response_type: "token" },
+      { code_challenge: "" },
+      { code_challenge_method: "plain" },
+      { scope: "openid" },
+      { resource: "https://evil.example/api/mcp" },
+    ]
+    for (const extra of broken) {
+      for (const decision of ["approve", "deny"]) {
+        const post = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields(clientId, pkcePair().challenge, { redirect_uri: "https://evil.example/phish", ...extra }), decision }))
+        expect(post.status).toBe(400)
+        expect(post.headers.get("location")).toBeNull()
+      }
+    }
+    // Only a valid request that the person explicitly denies goes back to the client.
+    const denied = await authorize(form("/api/mcp/oauth/authorize", { ...consentFields(clientId, pkcePair().challenge, { redirect_uri: "https://evil.example/phish" }), decision: "deny" }))
+    expect(denied.status).toBe(303)
+    expect(new URL(denied.headers.get("location") as string).searchParams.get("iss")).toBe(ORIGIN)
   })
 
   it("the consent needs a sealing secret for the wallet", async () => {
@@ -252,7 +279,11 @@ describe("MCP routes", () => {
 
   it("token endpoint: refresh, unsupported grants, store errors", async () => {
     const { clientId, tokens } = await connect()
-    const refreshed = await token(form("/api/mcp/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId }))
+    // RFC 8707: a refresh for another resource is refused and does not use up the token.
+    const foreign = await token(form("/api/mcp/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId, resource: "https://other.example/api/mcp" }))
+    expect(foreign.status).toBe(400)
+    expect((await foreign.json()).error).toBe("invalid_target")
+    const refreshed = await token(form("/api/mcp/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId, resource: `${ORIGIN}/api/mcp` }))
     expect(refreshed.status).toBe(200)
     const reused = await token(new Request(`${ORIGIN}/api/mcp/oauth/token`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId }) }))
     expect(reused.status).toBe(400)

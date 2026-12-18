@@ -1,4 +1,3 @@
-import { redirect } from "next/navigation"
 import { readAgentWallet } from "@/lib/agent-wallet/cookie"
 import { ConsentForm } from "@/components/mcp/consent-form"
 import { readOpenRouterConnection } from "@/lib/connections/openrouter"
@@ -43,8 +42,9 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
     return <Shell><h1 className="mt-2 text-lg font-semibold text-slate-100">No pudimos abrir el pedido</h1><p className="mt-3 text-sm text-slate-400">El almacenamiento no responde en este momento. Volvé a intentar desde tu cliente MCP.</p></Shell>
   }
   if (!check.ok) {
-    if (check.redirect) redirect(check.redirect)
-    return <Shell><h1 className="mt-2 text-lg font-semibold text-slate-100">Pedido no válido</h1><p className="mt-3 text-sm text-slate-400">{check.description}</p></Shell>
+    // Never redirected: before the person presses Approve or Deny, an error is only shown here,
+    // so a registered client cannot use this page to bounce visitors to its own redirect URI.
+    return <Shell><h1 className="mt-2 text-lg font-semibold text-slate-100">Pedido no válido</h1><p className="mt-3 text-sm text-slate-400">{check.description}</p><p className="mt-3 text-xs text-slate-500">No se conectó nada. Cerrá esta pestaña y volvé a conectar desde tu cliente MCP.</p></Shell>
   }
 
   const { request, client } = check
