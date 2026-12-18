@@ -8,7 +8,9 @@ import {
   newId,
   newToken,
   openGrantSecret,
+  openPendingSecret,
   sealGrantSecret,
+  sealPendingSecret,
   tokenHash,
   unwrapDataKey,
   verifyPkce,
@@ -75,8 +77,9 @@ export type Grant = {
   /** The wallet seed, encrypted under the grant's data key (see lib/mcp/crypto.ts). */
   wallet: Sealed
   /**
-   * The person's OpenRouter login key (from their OpenRouter connection at consent), encrypted
-   * under the same data key. Hires answer with it; absent when they had not connected OpenRouter.
+   * The person's OpenRouter login key, encrypted under the same data key. Sealed at consent when
+   * they had connected OpenRouter, or later from /connect through a pending hand-off (see
+   * setPendingOpenRouterKey). Hires answer with it; absent when they never handed one over.
    */
   openrouter?: Sealed
   active: boolean
@@ -98,6 +101,8 @@ const KEY = {
   access: (hash: string) => `mcp:at:${hash}`,
   refresh: (hash: string) => `mcp:rt:${hash}`,
   refreshUsed: (hash: string) => `mcp:rt-used:${hash}`,
+  /** An OpenRouter key handed to an approved grant from /connect, waiting for its next request. */
+  pendingOpenRouter: (id: string) => `mcp:grant-or-pending:${id}`,
 }
 
 async function readJson<T>(store: KvStore, key: string): Promise<T | null> {
@@ -386,10 +391,14 @@ async function writeLiveGrant(store: KvStore, grant: Grant): Promise<boolean> {
   return false
 }
 
-/** Tombstone first, then delete: the order writeLiveGrant relies on. */
+/**
+ * Tombstone first, then delete: the order writeLiveGrant and setPendingOpenRouterKey rely on. The
+ * OpenRouter key waiting for the grant goes with it.
+ */
 async function eraseGrant(store: KvStore, grantId: string): Promise<void> {
   await store.set(KEY.revoked(grantId), "1", REVOKED_TTL_SECONDS)
   await store.del(KEY.grant(grantId))
+  await store.del(KEY.pendingOpenRouter(grantId))
 }
 
 // ---------------------------------------------------------------- per-owner grant index
@@ -516,6 +525,82 @@ export async function revokeGrant(store: KvStore, grantId: string, viewer?: Gran
   return true
 }
 
+// ---------------------------------------------------------------- OpenRouter hand-off after consent
+
+/** A pending OpenRouter key: sealed under the server secret and the grant id (sealPendingSecret). */
+type PendingOpenRouter = { v: 1; sealed: Sealed; createdAt: string }
+
+/**
+ * Hands the person's OpenRouter key to a client they already approved, from /connect. The browser
+ * never holds the client's token, so it cannot seal under the grant's data key: the key waits in
+ * a pending record (sealed under the server secret and the grant id, TTL.pendingOpenRouterSeconds)
+ * until the client's next request moves it into the grant (absorbPendingOpenRouter). At rest it has
+ * the protection of the sealed OpenRouter cookie it was copied from, and it lives only until then.
+ * A grant that already has a key gets the new one (the person logged in to OpenRouter again).
+ * Only a live, active grant the viewer owns (the same rule as revokeGrant) is accepted. A record
+ * that lands after a revocation is deleted again: the tombstone is checked after the write, and
+ * eraseGrant deletes the record after writing the tombstone.
+ */
+export async function setPendingOpenRouterKey(store: KvStore, grantId: string, viewer: GrantViewer, openrouterKey: string, now: Date = new Date()): Promise<boolean> {
+  if (!GRANT_ID.test(grantId) || typeof openrouterKey !== "string" || openrouterKey.length < 8) return false
+  const grant = await getGrant(store, grantId)
+  if (!grant?.active || !viewerOwns(grant, viewer)) return false
+  const keyBytes = Buffer.from(openrouterKey, "utf8")
+  let record: PendingOpenRouter
+  try {
+    record = { v: 1, sealed: sealPendingSecret(keyBytes, grantId, "openrouter"), createdAt: now.toISOString() }
+  } finally {
+    keyBytes.fill(0)
+  }
+  await writeJson(store, KEY.pendingOpenRouter(grantId), record, TTL.pendingOpenRouterSeconds)
+  if (!(await isRevoked(store, grantId))) return true
+  await store.del(KEY.pendingOpenRouter(grantId))
+  return false
+}
+
+/**
+ * Moves a pending OpenRouter key into the grant: sealed under the data key the client's token just
+ * opened, written back through writeLiveGrant (so a revoked grant never comes back), then the
+ * pending record is deleted. Returns the grant to serve this request with, or null when the grant
+ * was revoked meanwhile. A pending record that does not open is dropped.
+ * The record is deleted only if it is still the one read here: a key handed over again meanwhile
+ * waits for the next request (a small window remains, as the store has no compare-and-delete).
+ */
+async function absorbPendingOpenRouter(store: KvStore, grant: Grant, dataKey: Buffer): Promise<Grant | null> {
+  const key = KEY.pendingOpenRouter(grant.id)
+  const raw = await store.get(key)
+  if (raw === null) return grant
+  let pending: PendingOpenRouter | null = null
+  try {
+    pending = JSON.parse(raw) as PendingOpenRouter
+  } catch {
+    // Corrupt: dropped below.
+  }
+  const plain = pending?.v === 1 && pending.sealed ? openPendingSecret(pending.sealed, grant.id, "openrouter") : null
+  if (!plain || plain.length < 8) {
+    plain?.fill(0)
+    await store.del(key)
+    return grant
+  }
+  let updated: Grant
+  try {
+    updated = { ...grant, openrouter: sealGrantSecret(dataKey, plain, grant.id, "openrouter") }
+  } finally {
+    plain.fill(0)
+  }
+  if (!(await writeLiveGrant(store, updated))) {
+    await store.del(key)
+    return null
+  }
+  if ((await store.get(key)) === raw) await store.del(key)
+  return updated
+}
+
+/** Whether an OpenRouter key is waiting for the grant's next request. */
+async function hasPendingOpenRouter(store: KvStore, grantId: string): Promise<boolean> {
+  return (await store.get(KEY.pendingOpenRouter(grantId))) !== null
+}
+
 export type GrantSummary = {
   id: string
   clientName: string
@@ -524,6 +609,8 @@ export type GrantSummary = {
   capMicro: number
   /** True when hires answer with the person's own OpenRouter login. */
   ownModel: boolean
+  /** True when an OpenRouter key handed over from /connect waits for the client's next request. */
+  pendingOwnModel: boolean
   createdAt: string
   lastRefreshAt: string
   /** True when a Google account owns it: it can be seen and revoked from any signed-in browser. */
@@ -545,18 +632,23 @@ export async function listGrants(store: KvStore, viewer: GrantViewer): Promise<G
     const grant = await getGrant(store, id)
     if (grant?.active && viewerOwns(grant, viewer)) live.push(grant)
   }
-  return live.sort(oldestFirst).map((grant) => ({
-    id: grant.id,
-    clientName: grant.clientName,
-    redirectHost: grant.redirectHost,
-    scopes: grant.scopes,
-    capMicro: grant.capMicro,
-    ownModel: Boolean(grant.openrouter),
-    createdAt: grant.createdAt,
-    lastRefreshAt: grant.refreshedAt,
-    google: googleTagOf(grant) !== null,
-    thisBrowser: Boolean(viewer.uid) && grant.uid === viewer.uid,
-  }))
+  const summaries: GrantSummary[] = []
+  for (const grant of live.sort(oldestFirst)) {
+    summaries.push({
+      id: grant.id,
+      clientName: grant.clientName,
+      redirectHost: grant.redirectHost,
+      scopes: grant.scopes,
+      capMicro: grant.capMicro,
+      ownModel: Boolean(grant.openrouter),
+      pendingOwnModel: await hasPendingOpenRouter(store, grant.id),
+      createdAt: grant.createdAt,
+      lastRefreshAt: grant.refreshedAt,
+      google: googleTagOf(grant) !== null,
+      thisBrowser: Boolean(viewer.uid) && grant.uid === viewer.uid,
+    })
+  }
+  return summaries
 }
 
 // ---------------------------------------------------------------- tokens
@@ -683,7 +775,12 @@ export type AuthenticatedGrant = { grant: Grant; scopes: McpScope[]; dataKey: Bu
 
 export type AuthResult = { ok: true; value: AuthenticatedGrant } | { ok: false; error: "invalid_token"; description: string }
 
-/** Checks a bearer token for the MCP endpoint and opens the grant's data key with it. */
+/**
+ * Checks a bearer token for the MCP endpoint and opens the grant's data key with it. With the data
+ * key open, an OpenRouter key handed over from /connect is moved into the grant (see
+ * absorbPendingOpenRouter), so this very request already hires with it. A failure to move it never
+ * fails the request: the key keeps waiting for the next one.
+ */
 export async function authenticateAccessToken(store: KvStore, token: string | null, origin: string, now: Date = new Date()): Promise<AuthResult> {
   const invalid = (description: string): AuthResult => ({ ok: false, error: "invalid_token", description })
   if (!token || !isTokenOf("access", token)) return invalid("Missing or malformed access token.")
@@ -694,7 +791,18 @@ export async function authenticateAccessToken(store: KvStore, token: string | nu
   if (!grant || !grant.active) return invalid("This connection was revoked in the browser.")
   const dataKey = unwrapDataKey(record.wrapped, token, grant.id, "access")
   if (!dataKey) return invalid("The access token could not be opened.")
-  return { ok: true, value: { grant, scopes: record.scopes, dataKey } }
+  let served = grant
+  try {
+    const absorbed = await absorbPendingOpenRouter(store, grant, dataKey)
+    if (!absorbed) {
+      dataKey.fill(0)
+      return invalid("This connection was revoked in the browser.")
+    }
+    served = absorbed
+  } catch {
+    // The store or the sealing failed: serve the grant as it was; the key waits for the next request.
+  }
+  return { ok: true, value: { grant: served, scopes: record.scopes, dataKey } }
 }
 
 /** The wallet seed of an authenticated grant. The caller zeroes it after use. */

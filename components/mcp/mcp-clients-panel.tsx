@@ -1,12 +1,14 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { Check, Copy, Plug, Unplug } from "lucide-react"
+import { Check, Copy, KeyRound, Plug, Unplug } from "lucide-react"
 
 // "Conectar Claude Code / Cursor" and "Clientes MCP conectados": how to point an MCP client at
 // this server, and the clients this browser approved (plus, when signed in with Google, those the
-// account owns from any browser), each one revocable. On /connect the setup steps are already on
-// the page, so it shows only the list (showSetup false).
+// account owns from any browser), each one revocable. Each client can also take this browser's
+// OpenRouter login after it was approved ("Usar mi OpenRouter"): the key waits, sealed, and the
+// client starts using it on its next request. On /connect the setup steps are already on the page,
+// so it shows only the list (showSetup false).
 
 type ConnectedClient = {
   id: string
@@ -15,6 +17,8 @@ type ConnectedClient = {
   scopes: string[]
   capUsdc: string
   ownModel?: boolean
+  /** An OpenRouter key handed over from here waits for the client's next request. */
+  pendingOwnModel?: boolean
   createdAt: string
   lastRefreshAt: string
   /** Owned by the Google account (absent from servers before Google owners existed). */
@@ -24,6 +28,14 @@ type ConnectedClient = {
 }
 
 type GoogleState = { enabled: boolean; signedIn: boolean }
+
+/** The OpenRouter login, coming back to the connected clients on /connect. */
+const OPENROUTER_LOGIN_HREF = `/api/connections/openrouter/start?returnTo=${encodeURIComponent("/connect#contratar")}`
+
+function modelLabel(client: ConnectedClient): string {
+  if (client.pendingOwnModel) return "tu OpenRouter, pendiente"
+  return client.ownModel ? "responde tu OpenRouter" : "sin tu OpenRouter"
+}
 
 function ownerLabel(client: ConnectedClient): string {
   if (!client.google) return "Solo este navegador"
@@ -60,14 +72,16 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<string | null>(null)
   const [google, setGoogle] = useState<GoogleState>({ enabled: false, signedIn: false })
+  const [openrouterConnected, setOpenrouterConnected] = useState(false)
 
   const load = useCallback(async () => {
     try {
       const response = await fetch("/api/mcp/grants", { cache: "no-store" })
-      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; clients?: ConnectedClient[]; google?: GoogleState }
+      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; clients?: ConnectedClient[]; google?: GoogleState; openrouterConnected?: boolean }
       if (!response.ok || !data.ok) throw new Error(data.error || "No pudimos leer los clientes conectados.")
       setClients(data.clients ?? [])
       setGoogle({ enabled: Boolean(data.google?.enabled), signedIn: Boolean(data.google?.signedIn) })
+      setOpenrouterConnected(Boolean(data.openrouterConnected))
       setError("")
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "No pudimos leer los clientes conectados.")
@@ -88,6 +102,20 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
       await load()
     } catch (revokeError) {
       setError(revokeError instanceof Error ? revokeError.message : "No pudimos desconectarlo.")
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handOpenRouter = async (id: string) => {
+    setBusy(id)
+    try {
+      const response = await fetch(`/api/mcp/grants/${encodeURIComponent(id)}/openrouter`, { method: "POST" })
+      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string }
+      if (!response.ok || !data.ok) throw new Error(data.error || "No pudimos pasarle tu OpenRouter.")
+      await load()
+    } catch (handError) {
+      setError(handError instanceof Error ? handError.message : "No pudimos pasarle tu OpenRouter.")
     } finally {
       setBusy(null)
     }
@@ -121,15 +149,26 @@ export function McpClientsPanel({ showSetup = true }: { showSetup?: boolean }) {
       {clients && clients.length === 0 ? <p className="mt-2 text-xs text-slate-500">Ninguno todavía.</p> : null}
       <ul className="mt-2 space-y-2">
         {(clients ?? []).map((client) => (
-          <li key={client.id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-[#050a12] px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs text-slate-100">{client.clientName}</p>
-              <p className={`truncate text-[10px] ${client.google ? "text-cyan-200" : "text-slate-400"}`}>{ownerLabel(client)}</p>
-              <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · {client.ownModel ? "responde tu OpenRouter" : "sin tu OpenRouter"} · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
+          <li key={client.id} className="rounded-lg border border-slate-800 bg-[#050a12] px-3 py-2">
+            <div className="flex items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs text-slate-100">{client.clientName}</p>
+                <p className={`truncate text-[10px] ${client.google ? "text-cyan-200" : "text-slate-400"}`}>{ownerLabel(client)}</p>
+                <p className="truncate font-mono text-[10px] text-slate-500">{client.capUsdc} USDC/día · {modelLabel(client)} · desde {new Date(client.createdAt).toLocaleDateString()} · {client.redirectHost}</p>
+              </div>
+              <button type="button" onClick={() => void revoke(client.id)} disabled={busy !== null} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300/30 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-rose-200 disabled:opacity-50">
+                <Unplug className="h-3 w-3" />{busy === client.id ? "…" : "Desconectar"}
+              </button>
             </div>
-            <button type="button" onClick={() => void revoke(client.id)} disabled={busy !== null} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300/30 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-rose-200 disabled:opacity-50">
-              <Unplug className="h-3 w-3" />{busy === client.id ? "…" : "Desconectar"}
-            </button>
+            {client.pendingOwnModel ? (
+              <p className="mt-1.5 text-[11px] leading-5 text-emerald-200">Se aplica la próxima vez que el cliente se conecte.</p>
+            ) : openrouterConnected ? (
+              <button type="button" onClick={() => void handOpenRouter(client.id)} disabled={busy !== null} className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-cyan-300/30 px-2.5 py-1 text-[10px] uppercase tracking-wider text-cyan-100 disabled:opacity-50">
+                <KeyRound className="h-3 w-3" />{client.ownModel ? "Cambiar OpenRouter" : "Usar mi OpenRouter"}
+              </button>
+            ) : client.ownModel ? null : (
+              <a href={OPENROUTER_LOGIN_HREF} className="mt-1.5 inline-flex text-[11px] text-cyan-300 underline-offset-2 hover:underline">Conectá OpenRouter para que responda con tu cuenta</a>
+            )}
           </li>
         ))}
       </ul>

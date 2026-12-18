@@ -111,6 +111,20 @@ there).
   over MCP answers with it, on the model your team chose for that agent (`openai/gpt-4o-mini`
   when it has none). The consent page says which model will answer and links to the OpenRouter
   login when you have not connected it. Disconnecting the client deletes that key too.
+- **OpenRouter after the approval.** Connected OpenRouter after approving a client? On `/connect`,
+  press "Usar mi OpenRouter" on that client ("Cambiar OpenRouter" replaces a key it already
+  has, after you log in to OpenRouter again). No reconnecting: the browser never holds the
+  client's token, so the key waits in Redis, encrypted (AES-256-GCM) under a key derived from the
+  server secret and the connection's id, for up to 7 days, the same protection as the sealed
+  OpenRouter cookie it comes from. The client's next request moves it into the connection under
+  the token-wrapped data key and deletes the waiting copy. Disconnecting deletes it as well.
+- **Who owns a connection.** If you are signed in with Google when you approve, the connection
+  belongs to your Google account (only a keyed tag of it is stored, never your email): you see it,
+  hand it your OpenRouter and disconnect it from any browser signed into that account, and its
+  hires attest and build 8004 reputation for the same owner as the chat. Otherwise it belongs to
+  the browser that approved it. Either way the agents' wallet and the per-browser daily spend stay
+  with the approving browser. Connections approved before this existed keep working, listed and
+  revocable from their browser.
 - **Caps.** Each connection has its own daily cap (0.1 USDC by default, never above the wallet's
   cap, which it shares with the chat). Above either cap nothing is paid and the client gets a
   link to `/mcp/approve` (valid 15 minutes) so you can approve that one hire in the browser; even

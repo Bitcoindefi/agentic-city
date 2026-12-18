@@ -20,6 +20,7 @@ import {
   registerClient,
   revokeGrant,
   revokeToken,
+  setPendingOpenRouterKey,
 } from "@/lib/mcp/oauth"
 import { createMemoryStore, type KvStore } from "@/lib/security/kv-store"
 import { browserOwner } from "@/lib/solana/agent-owner"
@@ -577,6 +578,107 @@ describe("MCP OAuth", () => {
     })
   })
 
+  describe("OpenRouter handed to a grant after consent", () => {
+    const OTHER_UID = "b".repeat(32)
+    const ANA = "a1".repeat(10)
+    const LATER = "sk-or-v1-connected-after-consent"
+    const pendingKey = (id: string) => `mcp:grant-or-pending:${id}`
+
+    beforeEach(() => {
+      process.env.SOLANA_SERVER_SECRET = "mcp-oauth-owner-secret"
+    })
+
+    it("is stored, sealed, only for a live grant its owner hands it to", async () => {
+      const { grant } = await connectGrant(store, { now: now() })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: OTHER_UID }, LATER, now())).toBe(false)
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: OTHER_UID, googleTag: ANA }, LATER, now())).toBe(false)
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: null }, LATER, now())).toBe(false)
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+      expect(await setPendingOpenRouterKey(store, "f".repeat(32), { uid: UID }, LATER, now())).toBe(false)
+      expect(await setPendingOpenRouterKey(store, "nope", { uid: UID }, LATER, now())).toBe(false)
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, "short", now())).toBe(false)
+
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(true)
+      const raw = await store.get(pendingKey(grant.id))
+      expect(raw).not.toBeNull()
+      expect(raw).not.toContain(LATER)
+      expect((await listGrants(store, { uid: UID }))[0]).toMatchObject({ ownModel: false, pendingOwnModel: true })
+      // It waits at most TTL.pendingOpenRouterSeconds.
+      clock += (TTL.pendingOpenRouterSeconds + 1) * 1000
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+    })
+
+    it("a grant's Google owner can hand it over from another browser; an old grant from its browser", async () => {
+      const owned = await connectGrant(store, { now: now(), owner: { kind: "google", tag: ANA } })
+      expect(await setPendingOpenRouterKey(store, owned.grant.id, { uid: OTHER_UID, googleTag: ANA }, LATER, now())).toBe(true)
+      const old = await connectGrant(store, { now: now() })
+      expect(old.grant.owner).toBeUndefined()
+      expect(await setPendingOpenRouterKey(store, old.grant.id, { uid: UID }, LATER, now())).toBe(true)
+    })
+
+    it("is not accepted for a grant whose code was never exchanged", async () => {
+      const client = await newClient(store)
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, pkcePair().challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const { grant } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet: await createAgentWallet(UID), capMicro: 100_000, team: [] }, now())
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(false)
+    })
+
+    it("the client's next request moves it into the grant, then the pending record is gone", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(true)
+      const auth = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      if (!auth.ok) throw new Error("auth failed")
+      // This same request already hires with it.
+      expect(openGrantOpenRouterKey(auth.value)).toBe(LATER)
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+      const stored = await store.get(`mcp:grant:${grant.id}`)
+      expect(JSON.parse(stored as string).openrouter).toMatchObject({ iv: expect.any(String), tag: expect.any(String), ct: expect.any(String) })
+      expect(stored).not.toContain(LATER)
+      expect((await listGrants(store, { uid: UID }))[0]).toMatchObject({ ownModel: true, pendingOwnModel: false })
+      // Later requests read it from the grant.
+      const again = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      if (!again.ok) throw new Error("auth failed")
+      expect(openGrantOpenRouterKey(again.value)).toBe(LATER)
+    })
+
+    it("replaces the key of a grant that already has one", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: "sk-or-v1-first-login-key" })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(true)
+      expect((await listGrants(store, { uid: UID }))[0]).toMatchObject({ ownModel: true, pendingOwnModel: true })
+      const auth = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      if (!auth.ok) throw new Error("auth failed")
+      expect(openGrantOpenRouterKey(auth.value)).toBe(LATER)
+      const again = await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())
+      expect(again.ok && openGrantOpenRouterKey(again.value)).toBe(LATER)
+    })
+
+    it("a failure to move it never fails the request: the key keeps waiting", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(true)
+      const failingWrites: KvStore = { ...store, set: async () => { throw new Error("down") } }
+      const auth = await authenticateAccessToken(failingWrites, tokens.access_token, ORIGIN, now())
+      expect(auth.ok).toBe(true)
+      if (auth.ok) expect(openGrantOpenRouterKey(auth.value)).toBeNull()
+      expect(await store.get(pendingKey(grant.id))).not.toBeNull()
+      // A record that does not open (say, the server secret changed) is dropped, the request served.
+      await store.set(pendingKey(grant.id), JSON.stringify({ v: 1, sealed: { iv: "AAAAAAAAAAAAAAAA", tag: "AAAAAAAAAAAAAAAAAAAAAA", ct: "AAAA" }, createdAt: now().toISOString() }), 60)
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(true)
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+    })
+
+    it("revoking the grant deletes it, and a revoked grant takes none", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(true)
+      expect(await revokeGrant(store, grant.id, { uid: UID })).toBe(true)
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+      expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, LATER, now())).toBe(false)
+      expect(await store.get(pendingKey(grant.id))).toBeNull()
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+    })
+  })
+
   describe("revocation racing a refresh or an exchange", () => {
     type Hook = { op: "get" | "set"; key: string; when: "before" | "after"; run: () => Promise<unknown> }
     /** The same store, except that one read or write of `key` also runs `run` right before or after it. */
@@ -634,6 +736,38 @@ describe("MCP OAuth", () => {
         expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
       })
     }
+
+    // A pending OpenRouter key being moved into the grant while the person presses Desconectar:
+    // right after the pending record is read, just before the grant is written back, just after.
+    const absorbWindows: Array<{ name: string; hook: (id: string) => Omit<Hook, "run"> }> = [
+      { name: "after the pending key is read", hook: (id) => ({ op: "get", key: `mcp:grant-or-pending:${id}`, when: "after" }) },
+      { name: "just before the grant takes the key", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "before" }) },
+      { name: "just after the grant takes the key", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "after" }) },
+    ]
+
+    for (const window of absorbWindows) {
+      it(`a revoke ${window.name} sticks: the grant never comes back with the handed key`, async () => {
+        const { tokens, grant } = await connectGrant(store, { now: now() })
+        expect(await setPendingOpenRouterKey(store, grant.id, { uid: UID }, "sk-or-v1-handed-later-key", now())).toBe(true)
+        let revoked: boolean | null = null
+        const raced = racing(store, { ...window.hook(grant.id), run: async () => { revoked = await revokeGrant(store, grant.id, { uid: UID }) } })
+        const auth = await authenticateAccessToken(raced, tokens.access_token, ORIGIN, now())
+        expect(revoked).toBe(true)
+        expect(auth.ok).toBe(false)
+        expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+        expect(await store.get(`mcp:grant-or-pending:${grant.id}`)).toBeNull()
+        expect(await getGrant(store, grant.id)).toBeNull()
+        expect(await listGrants(store, { uid: UID })).toEqual([])
+      })
+    }
+
+    it("a pending key written as the grant is revoked is deleted again", async () => {
+      const { grant } = await connectGrant(store, { now: now() })
+      // The revoke lands between the hand-off's ownership check and its write.
+      const raced = racing(store, { op: "set", key: `mcp:grant-or-pending:${grant.id}`, when: "before", run: () => revokeGrant(store, grant.id, { uid: UID }) })
+      expect(await setPendingOpenRouterKey(raced, grant.id, { uid: UID }, "sk-or-v1-handed-later-key", now())).toBe(false)
+      expect(await store.get(`mcp:grant-or-pending:${grant.id}`)).toBeNull()
+    })
 
     it("a revoke right after a refresh also ends the tokens that refresh issued", async () => {
       const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: "sk-or-v1-abcdefghijklmnop" })

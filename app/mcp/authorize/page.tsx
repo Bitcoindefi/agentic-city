@@ -79,7 +79,7 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
           <p>
             {hostedModel
               ? "Todavía no conectaste OpenRouter: por ahora responde el modelo de la ciudad, que pone el operador con un límite diario."
-              : "Todavía no conectaste OpenRouter y esta ciudad no ofrece un modelo propio: el cliente va a poder ver tus agentes y tu wallet, pero no contratar. Conectá OpenRouter acá antes de aprobar; si lo conectás después, vas a tener que volver a conectar este cliente."}
+              : "Todavía no conectaste OpenRouter y esta ciudad no ofrece un modelo propio: el cliente va a poder ver tus agentes y tu wallet, pero no contratar. Conectá OpenRouter acá antes de aprobar, o más tarde desde /connect, en tus clientes conectados."}
           </p>
           {loginFailed ? <p role="alert" className="text-xs text-rose-200">No se pudo conectar OpenRouter. Probá de nuevo.</p> : null}
           <a href={loginHref} className="inline-flex min-h-10 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15">Conectar OpenRouter con tu cuenta</a>

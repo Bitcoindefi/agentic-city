@@ -8,7 +8,9 @@ import {
   newDataKey,
   newToken,
   openGrantSecret,
+  openPendingSecret,
   sealGrantSecret,
+  sealPendingSecret,
   tokenHash,
   unwrapDataKey,
   verifyPkce,
@@ -112,5 +114,44 @@ describe("MCP crypto", () => {
     expect(openGrantSecret(key, sealed, "e".repeat(32), "openrouter")).toBeNull()
     expect(openGrantSecret(newDataKey(), sealed, GRANT, "openrouter")).toBeNull()
     expect(openGrantSecret(key, sealed, GRANT, "seed")).toBeNull()
+  })
+
+  describe("pending secrets (an OpenRouter key handed to a grant after consent)", () => {
+    const KEY = "sk-or-v1-handed-later"
+
+    it("round-trips under the server secret, bound to the grant", () => {
+      const sealed = sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "openrouter")
+      expect(JSON.stringify(sealed)).not.toContain("handed")
+      expect(openPendingSecret(sealed, GRANT, "openrouter")?.toString("utf8")).toBe(KEY)
+      // Another grant's key (HKDF info) and AAD: it never opens there.
+      expect(openPendingSecret(sealed, "e".repeat(32), "openrouter")).toBeNull()
+      expect(openPendingSecret({ ...sealed, ct: Buffer.from("tampered").toString("base64url") }, GRANT, "openrouter")).toBeNull()
+    })
+
+    it("the AAD binds the purpose: same key, other purpose, does not open", () => {
+      const sealed = sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "openrouter")
+      // The derived key depends only on the server secret and the grant, so this isolates the AAD.
+      expect(openPendingSecret(sealed, GRANT, "seed" as "openrouter")).toBeNull()
+      const other = sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "other" as "openrouter")
+      expect(openPendingSecret(other, GRANT, "openrouter")).toBeNull()
+    })
+
+    it("is not interchangeable with a grant's sealed secrets", () => {
+      const dataKey = newDataKey()
+      const inGrant = sealGrantSecret(dataKey, Buffer.from(KEY, "utf8"), GRANT, "openrouter")
+      expect(openPendingSecret(inGrant, GRANT, "openrouter")).toBeNull()
+      expect(openGrantSecret(dataKey, sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "openrouter"), GRANT, "openrouter")).toBeNull()
+    })
+
+    it("needs the server secret, opens after a rotation, and refuses to seal without one", () => {
+      const sealed = sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "openrouter")
+      process.env.BETTER_AUTH_SECRET = "another-secret"
+      expect(openPendingSecret(sealed, GRANT, "openrouter")).toBeNull()
+      process.env.CONNECTIONS_SECRET_PREVIOUS = "mcp-crypto-secret"
+      expect(openPendingSecret(sealed, GRANT, "openrouter")?.toString("utf8")).toBe(KEY)
+      delete process.env.BETTER_AUTH_SECRET
+      delete process.env.CONNECTIONS_SECRET_PREVIOUS
+      expect(() => sealPendingSecret(Buffer.from(KEY, "utf8"), GRANT, "openrouter")).toThrow(/BETTER_AUTH_SECRET/)
+    })
   })
 })

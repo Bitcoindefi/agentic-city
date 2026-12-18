@@ -10,6 +10,8 @@ import { serverSecrets } from "@/lib/connections/sealed-cookie"
 // secret AND the raw bearer token, with the grant id and the token kind as domain separation.
 // Redis only holds token hashes, so a copy of Redis plus the server secret still cannot open a
 // grant without a live token; revoking a grant deletes the ciphertexts themselves.
+// One exception, short-lived by design: a secret the browser hands to an existing grant waits
+// under a server-secret key until the client's next request (sealPendingSecret below).
 // The server secrets are the shared list of lib/connections/sealed-cookie.ts.
 
 export type TokenKind = "code" | "access" | "refresh"
@@ -114,6 +116,45 @@ function grantSecretAad(label: GrantSecretLabel, grantId: string, bind: string):
  */
 export function sealGrantSecret(dataKey: Buffer, bytes: Uint8Array, grantId: string, label: GrantSecretLabel, bind = ""): Sealed {
   return encrypt(dataKey, Buffer.from(bytes), grantSecretAad(label, grantId, bind))
+}
+
+/** What can wait for a grant's next request (see sealPendingSecret). */
+export type PendingSecretPurpose = "openrouter"
+
+/**
+ * Key for a grant's pending secret: HKDF-SHA256 over the server secret alone, with the grant id
+ * as domain separation, so one grant's key never opens another grant's record.
+ */
+function pendingKey(secret: string, grantId: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", Buffer.from(secret, "utf8"), Buffer.from("agentic-city:mcp-pending-salt:v1", "utf8"), `agentic-city:mcp-grant-pending:v1:${grantId}`, 32))
+}
+
+function pendingAad(purpose: PendingSecretPurpose, grantId: string): string {
+  return `pending:${purpose}:${grantId}`
+}
+
+/**
+ * Seals a secret the browser hands to an existing grant (today: the person's OpenRouter key,
+ * connected after they approved the client). The browser never holds the client's token, so it
+ * cannot seal under the grant's data key; this record waits, encrypted (AES-256-GCM) under a key
+ * derived from the server secret and the grant id, with an AAD that binds the grant and the
+ * purpose. At rest it has the same protection as the sealed OpenRouter cookie it was copied from
+ * (the server secret only), and it lives only until the client's next request moves it under the
+ * data key (see absorbPendingOpenRouter in lib/mcp/oauth.ts) or its short TTL ends.
+ */
+export function sealPendingSecret(bytes: Uint8Array, grantId: string, purpose: PendingSecretPurpose, env: Record<string, string | undefined> = process.env): Sealed {
+  const [secret] = serverSecrets(env)
+  if (!secret) throw new Error("Set BETTER_AUTH_SECRET (or CONNECTIONS_SECRET) to hand secrets to MCP clients.")
+  return encrypt(pendingKey(secret, grantId), Buffer.from(bytes), pendingAad(purpose, grantId))
+}
+
+/** Opens a pending secret with the current or the previous server secret; null when it does not open. */
+export function openPendingSecret(sealed: Sealed, grantId: string, purpose: PendingSecretPurpose, env: Record<string, string | undefined> = process.env): Buffer | null {
+  for (const secret of serverSecrets(env)) {
+    const plain = decrypt(pendingKey(secret, grantId), sealed, pendingAad(purpose, grantId))
+    if (plain) return plain
+  }
+  return null
 }
 
 /** Opens a grant secret; null when it does not open. A seed must be exactly 32 bytes. */

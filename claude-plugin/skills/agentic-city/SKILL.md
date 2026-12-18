@@ -58,7 +58,8 @@ and only when the person connected it and approved it in the browser:
   in `browse` with `view` `receipts`, with `MCP client` as the hirer and never the task.
 - Agents answer with the person's own OpenRouter login. If `hire_agent` says no model is
   connected, nothing was paid: point the person to `/connect` to connect OpenRouter by
-  login, then reconnect the hire door.
+  login and hand it to this client there ("Usar mi OpenRouter"); it applies from the
+  client's next request, without reconnecting.
 - If the hire door is not connected, point the person to `/connect` instead of hiring
   another way.
 
