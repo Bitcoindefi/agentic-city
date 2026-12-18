@@ -9,6 +9,7 @@ import {
   exchangeCode,
   getClient,
   getGrant,
+  indexKey,
   isAllowedRedirectUri,
   listGrants,
   openGrantOpenRouterKey,
@@ -346,7 +347,10 @@ describe("MCP OAuth", () => {
 
     it("keeps at most a few connections per browser, revoking the oldest", async () => {
       const first = await connectGrant(store, { now: now() })
-      for (let i = 0; i < MAX_GRANTS_PER_BROWSER; i++) await connectGrant(store, { now: now() })
+      for (let i = 0; i < MAX_GRANTS_PER_BROWSER; i++) {
+        clock += 1000 // the index is a set: age comes from each grant's createdAt
+        await connectGrant(store, { now: now() })
+      }
       const list = await listGrants(store, UID)
       expect(list).toHaveLength(MAX_GRANTS_PER_BROWSER)
       expect(list.some((grant) => grant.id === first.grant.id)).toBe(false)
@@ -354,6 +358,112 @@ describe("MCP OAuth", () => {
       // The evicted grant stays revoked even if its client refreshes right then.
       expect((await refreshTokens(store, { refreshToken: first.tokens.refresh_token, clientId: first.client.client_id }, ORIGIN, now())).ok).toBe(false)
       expect(await store.get(`mcp:grant:${first.grant.id}`)).toBeNull()
+    })
+  })
+
+  describe("per-browser grant index", () => {
+    const setKey = indexKey({ kind: "browser", id: UID })
+    const legacyKey = `mcp:grants:${UID}`
+
+    /** Approves a client at the current clock without exchanging the code yet. */
+    async function approveOnly() {
+      const client = await newClient(store)
+      const { verifier, challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const { code, grant } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet: await createAgentWallet(UID), capMicro: 100_000, team: [] }, now())
+      return { grant, exchange: () => exchangeCode(store, { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }, ORIGIN, now()) }
+    }
+
+    /** Rewrites the browser's index the way 54eb3b7 stored it: a JSON array under mcp:grants:<uid>. */
+    async function toLegacy(ids: string[]) {
+      for (const id of ids) await store.srem(setKey, id)
+      await store.set(legacyKey, JSON.stringify(ids), TTL.grantSeconds * 3)
+    }
+
+    it("keys the set by owner kind, apart from the legacy JSON key", () => {
+      expect(setKey).toBe(`mcp:grantset:browser:${UID}`)
+      expect(indexKey({ kind: "google", id: "tag" })).toBe("mcp:grantset:google:tag")
+      expect(setKey).not.toBe(legacyKey)
+    })
+
+    it("lists every grant when many codes are exchanged at the same moment", async () => {
+      const pending = []
+      for (let i = 0; i < MAX_GRANTS_PER_BROWSER; i++) pending.push(await approveOnly())
+      const results = await Promise.all(pending.map((item) => item.exchange()))
+      expect(results.every((result) => result.ok)).toBe(true)
+      const listed = (await listGrants(store, UID)).map((grant) => grant.id).sort()
+      expect(listed).toEqual(pending.map((item) => item.grant.id).sort())
+      expect((await store.smembers(setKey)).sort()).toEqual(listed)
+    })
+
+    it("still lists, and migrates, grants indexed by the old JSON array", async () => {
+      const a = await connectGrant(store, { now: now() })
+      const b = await connectGrant(store, { now: now() })
+      const c = await connectGrant(store, { now: now() })
+      // a and b only in the legacy array, c in the set, b in both after a partial migration.
+      await toLegacy([a.grant.id, b.grant.id, "not-a-grant-id"])
+      await store.sadd(setKey, b.grant.id, 60)
+      const listed = await listGrants(store, UID)
+      expect(listed.map((grant) => grant.id).sort()).toEqual([a.grant.id, b.grant.id, c.grant.id].sort())
+      expect(await store.get(legacyKey)).toBeNull()
+      expect((await store.smembers(setKey)).sort()).toEqual([a.grant.id, b.grant.id, c.grant.id].sort())
+      // Old grants keep working after the migration.
+      expect((await authenticateAccessToken(store, a.tokens.access_token, ORIGIN, now())).ok).toBe(true)
+      // A corrupt legacy value lists nothing extra and is cleared.
+      await store.set(legacyKey, "{nope", 60)
+      expect(await listGrants(store, UID)).toHaveLength(3)
+      expect(await store.get(legacyKey)).toBeNull()
+    })
+
+    it("revoking takes the grant out of both the set and the legacy array", async () => {
+      const old = await connectGrant(store, { now: now() })
+      const kept = await connectGrant(store, { now: now() })
+      const fresh = await connectGrant(store, { now: now() })
+      await toLegacy([old.grant.id, kept.grant.id])
+      expect(await revokeGrant(store, old.grant.id, UID)).toBe(true)
+      expect(await revokeGrant(store, fresh.grant.id, UID)).toBe(true)
+      expect(await store.get(legacyKey)).toBeNull()
+      expect(await store.smembers(setKey)).toEqual([kept.grant.id])
+      expect((await listGrants(store, UID)).map((grant) => grant.id)).toEqual([kept.grant.id])
+      expect((await authenticateAccessToken(store, old.tokens.access_token, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("counts legacy grants towards the limit and evicts by createdAt, never the grant being added", async () => {
+      // The oldest approval is exchanged last: it is the one being added, so it stays.
+      const latecomer = await approveOnly()
+      const others = []
+      for (let i = 0; i < MAX_GRANTS_PER_BROWSER; i++) {
+        clock += 1000
+        others.push(await connectGrant(store, { now: now() }))
+      }
+      // Half of them sit in the legacy array, in reverse age, so order cannot come from there.
+      await toLegacy(others.slice(0, 5).map((item) => item.grant.id).reverse())
+      expect((await latecomer.exchange()).ok).toBe(true)
+      const listed = (await listGrants(store, UID)).map((grant) => grant.id)
+      expect(listed).toHaveLength(MAX_GRANTS_PER_BROWSER)
+      expect(listed[0]).toBe(latecomer.grant.id)
+      expect(listed).not.toContain(others[0].grant.id)
+      expect(await store.get(`mcp:grant:${others[0].grant.id}`)).toBeNull()
+      expect(await store.get(`mcp:grant-revoked:${others[0].grant.id}`)).toBe("1")
+      expect(await store.smembers(setKey)).not.toContain(others[0].grant.id)
+      expect(await store.get(legacyKey)).toBeNull()
+    })
+
+    it("drops ids whose grant is gone before evicting a live one", async () => {
+      const live = []
+      for (let i = 0; i < MAX_GRANTS_PER_BROWSER - 1; i++) {
+        clock += 1000
+        live.push(await connectGrant(store, { now: now() }))
+      }
+      const expired = "f".repeat(32)
+      await store.sadd(setKey, expired, 60)
+      await store.sadd(setKey, "junk", 60)
+      clock += 1000
+      const last = await connectGrant(store, { now: now() })
+      const listed = (await listGrants(store, UID)).map((grant) => grant.id)
+      expect(listed).toEqual([...live, last].map((item) => item.grant.id))
+      expect((await store.smembers(setKey)).sort()).toEqual(listed.slice().sort())
     })
   })
 
@@ -383,6 +493,9 @@ describe("MCP OAuth", () => {
         del: (key) => inner.del(key),
         incr: (key, ttl) => inner.incr(key, ttl),
         decr: (key) => inner.decr(key),
+        sadd: (key, member, ttl) => inner.sadd(key, member, ttl),
+        srem: (key, member) => inner.srem(key, member),
+        smembers: (key) => inner.smembers(key),
       }
     }
 

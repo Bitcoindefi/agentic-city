@@ -20,6 +20,15 @@ export interface KvStore {
   /** Atomically increments a counter; the TTL is set when the counter is created. */
   incr(key: string, ttlSeconds: number): Promise<number>
   decr(key: string): Promise<number>
+  /**
+   * Adds a member to a set and refreshes the set's TTL, in one atomic step. A key that holds a
+   * plain string (set by `set`) cannot become a set: Redis answers WRONGTYPE, so use a new key.
+   */
+  sadd(key: string, member: string, ttlSeconds: number): Promise<void>
+  /** Removes a member from a set; the set disappears with its last member. */
+  srem(key: string, member: string): Promise<void>
+  /** Every member of a set, in no particular order; empty when the set does not exist. */
+  smembers(key: string): Promise<string[]>
 }
 
 type RedisConfig = { url: string; token: string }
@@ -43,6 +52,22 @@ export function createRedisStore(config: RedisConfig, fetchImpl: typeof fetch = 
     return data.result ?? null
   }
 
+  /** Runs the commands as one MULTI/EXEC transaction (Upstash REST /multi-exec). */
+  async function transaction(commands: Array<Array<string | number>>): Promise<unknown[]> {
+    const name = commands.map((args) => String(args[0])).join("+")
+    const response = await fetchImpl(`${config.url}/multi-exec`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${config.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(commands.map((args) => args.map(String))),
+      cache: "no-store",
+    })
+    const data = await response.json().catch(() => null) as Array<{ result?: unknown; error?: string }> | { error?: string } | null
+    if (!response.ok || !Array.isArray(data) || data.length !== commands.length || data.some((entry) => !entry || entry.error)) {
+      throw new Error(`KV ${name} failed (HTTP ${response.status}).`)
+    }
+    return data.map((entry) => entry.result ?? null)
+  }
+
   return {
     async get(key) {
       const result = await command(["GET", key])
@@ -64,10 +89,25 @@ export function createRedisStore(config: RedisConfig, fetchImpl: typeof fetch = 
     async decr(key) {
       return Number(await command(["DECR", key]))
     },
+    async sadd(key, member, ttlSeconds) {
+      await transaction([["SADD", key, member], ["EXPIRE", key, Math.max(1, Math.ceil(ttlSeconds))]])
+    },
+    async srem(key, member) {
+      await command(["SREM", key, member])
+    },
+    async smembers(key) {
+      const result = await command(["SMEMBERS", key])
+      return Array.isArray(result) ? result.filter((member): member is string => typeof member === "string") : []
+    },
   }
 }
 
-type Entry = { value: string; expiresAt: number }
+/** A plain value or a set. Like Redis, a key holds one kind or the other (WRONGTYPE otherwise). */
+type Entry = { value: string | Set<string>; expiresAt: number }
+
+function wrongType(command: string): Error {
+  return new Error(`KV ${command} failed (WRONGTYPE).`)
+}
 
 export function createMemoryStore(now: () => number = Date.now): KvStore {
   const entries = new Map<string, Entry>()
@@ -80,13 +120,23 @@ export function createMemoryStore(now: () => number = Date.now): KvStore {
     }
     return entry
   }
-  const write = (key: string, value: string, ttlSeconds: number) => {
+  const write = (key: string, value: string | Set<string>, ttlSeconds: number) => {
     entries.set(key, { value, expiresAt: now() + Math.max(1, ttlSeconds) * 1000 })
+  }
+  const readString = (key: string, command: string): Entry & { value: string } | null => {
+    const entry = read(key)
+    if (entry && typeof entry.value !== "string") throw wrongType(command)
+    return entry as Entry & { value: string } | null
+  }
+  const readSet = (key: string, command: string): Entry & { value: Set<string> } | null => {
+    const entry = read(key)
+    if (entry && typeof entry.value === "string") throw wrongType(command)
+    return entry as Entry & { value: Set<string> } | null
   }
 
   return {
     async get(key) {
-      return read(key)?.value ?? null
+      return readString(key, "GET")?.value ?? null
     },
     async set(key, value, ttlSeconds, options = {}) {
       if (options.onlyIfAbsent && read(key)) return false
@@ -97,18 +147,32 @@ export function createMemoryStore(now: () => number = Date.now): KvStore {
       entries.delete(key)
     },
     async incr(key, ttlSeconds) {
-      const entry = read(key)
+      const entry = readString(key, "INCR")
       const value = (entry ? Number(entry.value) : 0) + 1
       if (entry) entry.value = String(value)
       else write(key, String(value), ttlSeconds)
       return value
     },
     async decr(key) {
-      const entry = read(key)
+      const entry = readString(key, "DECR")
       const value = (entry ? Number(entry.value) : 0) - 1
       if (entry) entry.value = String(value)
       else write(key, String(value), 60)
       return value
+    },
+    async sadd(key, member, ttlSeconds) {
+      const members = readSet(key, "SADD")?.value ?? new Set<string>()
+      members.add(member)
+      write(key, members, ttlSeconds)
+    },
+    async srem(key, member) {
+      const entry = readSet(key, "SREM")
+      if (!entry) return
+      entry.value.delete(member)
+      if (entry.value.size === 0) entries.delete(key)
+    },
+    async smembers(key) {
+      return [...(readSet(key, "SMEMBERS")?.value ?? [])]
     },
   }
 }

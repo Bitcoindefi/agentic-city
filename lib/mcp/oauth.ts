@@ -80,7 +80,8 @@ const KEY = {
   client: (id: string) => `mcp:client:${id}`,
   grant: (id: string) => `mcp:grant:${id}`,
   revoked: (id: string) => `mcp:grant-revoked:${id}`,
-  index: (uid: string) => `mcp:grants:${uid}`,
+  /** Grant ids of a browser as a JSON array, as 54eb3b7 wrote them. Read and migrated, never written. */
+  legacyIndex: (uid: string) => `mcp:grants:${uid}`,
   code: (hash: string) => `mcp:code:${hash}`,
   codeUsed: (hash: string) => `mcp:code-used:${hash}`,
   access: (hash: string) => `mcp:at:${hash}`,
@@ -356,15 +357,89 @@ async function eraseGrant(store: KvStore, grantId: string): Promise<void> {
   await store.del(KEY.grant(grantId))
 }
 
-async function addToIndex(store: KvStore, uid: string, grantId: string): Promise<void> {
-  const ids = (await readJson<string[]>(store, KEY.index(uid))) ?? []
-  const next = [...ids.filter((id) => id !== grantId), grantId]
-  // Past the limit, the oldest connection is revoked rather than kept forever.
-  while (next.length > MAX_GRANTS_PER_BROWSER) {
-    const oldest = next.shift() as string
-    if (GRANT_ID.test(oldest)) await eraseGrant(store, oldest)
+// ---------------------------------------------------------------- per-owner grant index
+
+/**
+ * Who a grant is listed under. Today every grant is listed under the browser (ac_uid) that
+ * approved it. The key carries the owner's kind so that the same grant can also be listed under
+ * another kind of owner (a Google account) without the two ever sharing a key.
+ */
+export type GrantIndexOwner = { kind: "browser" | "google"; id: string }
+
+/**
+ * The owner's grant ids, kept as a Redis set so that concurrent code exchanges never drop one
+ * another's id. A new key on purpose: the legacy JSON string under KEY.legacyIndex would make
+ * SADD fail with WRONGTYPE.
+ */
+export function indexKey(owner: GrantIndexOwner): string {
+  return `mcp:grantset:${owner.kind}:${owner.id}`
+}
+
+const browserIndex = (uid: string): GrantIndexOwner => ({ kind: "browser", id: uid })
+
+/** Outlives the grants it lists (TTL.grantSeconds), refreshed on every add. */
+const INDEX_TTL_SECONDS = TTL.grantSeconds * 3
+
+/**
+ * Moves the ids of a browser's legacy JSON index into its set and deletes the JSON key. Returns
+ * the ids it found (empty when there was no legacy index). Running it twice at once is harmless:
+ * SADD and DEL are idempotent.
+ */
+async function migrateLegacyIndex(store: KvStore, uid: string): Promise<string[]> {
+  const raw = await store.get(KEY.legacyIndex(uid))
+  if (raw === null) return []
+  let parsed: unknown = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    // A corrupt legacy index lists nothing; it is still deleted below.
   }
-  await writeJson(store, KEY.index(uid), next, TTL.grantSeconds * 3)
+  const ids = Array.isArray(parsed) ? [...new Set(parsed.filter((id): id is string => typeof id === "string" && GRANT_ID.test(id)))] : []
+  for (const id of ids) await store.sadd(indexKey(browserIndex(uid)), id, INDEX_TTL_SECONDS)
+  await store.del(KEY.legacyIndex(uid))
+  return ids
+}
+
+/** Every grant id listed for the owner (the set plus, for a browser, its legacy index), deduped. */
+async function indexedIds(store: KvStore, owner: GrantIndexOwner): Promise<string[]> {
+  const legacy = owner.kind === "browser" ? await migrateLegacyIndex(store, owner.id) : []
+  const members = await store.smembers(indexKey(owner))
+  return [...new Set([...legacy, ...members])].filter((id) => GRANT_ID.test(id))
+}
+
+const oldestFirst = (a: Grant, b: Grant) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
+
+/**
+ * Lists a grant under its owner. Past the per-owner limit the oldest connections (by createdAt)
+ * are revoked rather than kept forever; the grant being added always stays. A set has no order,
+ * so the listed grants are read: ids whose grant is gone (expired or revoked) are dropped first.
+ */
+async function addToIndex(store: KvStore, owner: GrantIndexOwner, grantId: string): Promise<void> {
+  const key = indexKey(owner)
+  // Legacy ids count towards the limit, so they move into the set before the new id joins it.
+  if (owner.kind === "browser") await migrateLegacyIndex(store, owner.id)
+  await store.sadd(key, grantId, INDEX_TTL_SECONDS)
+  const ids = await store.smembers(key)
+  if (ids.length <= MAX_GRANTS_PER_BROWSER) return
+  const live: Grant[] = []
+  for (const id of ids) {
+    const grant = GRANT_ID.test(id) ? await getGrant(store, id) : null
+    if (grant?.active) live.push(grant)
+    else await store.srem(key, id)
+  }
+  const excess = live.length - MAX_GRANTS_PER_BROWSER
+  if (excess <= 0) return
+  const evicted = live.filter((grant) => grant.id !== grantId).sort(oldestFirst).slice(0, excess)
+  for (const grant of evicted) {
+    await eraseGrant(store, grant.id)
+    await store.srem(key, grant.id)
+  }
+}
+
+/** Unlists a grant from its browser's set and legacy index. */
+async function removeFromIndex(store: KvStore, uid: string, grantId: string): Promise<void> {
+  await migrateLegacyIndex(store, uid)
+  await store.srem(indexKey(browserIndex(uid)), grantId)
 }
 
 /**
@@ -380,8 +455,7 @@ export async function revokeGrant(store: KvStore, grantId: string, uid?: string)
   if (uid !== undefined && (!grant || grant.uid !== uid)) return false
   await eraseGrant(store, grantId)
   if (!grant) return false
-  const ids = (await readJson<string[]>(store, KEY.index(grant.uid))) ?? []
-  await writeJson(store, KEY.index(grant.uid), ids.filter((id) => id !== grantId), TTL.grantSeconds * 3)
+  await removeFromIndex(store, grant.uid, grantId)
   return true
 }
 
@@ -397,15 +471,14 @@ export type GrantSummary = {
   lastRefreshAt: string
 }
 
+/** The browser's live connections, oldest first (old grants from the legacy index included). */
 export async function listGrants(store: KvStore, uid: string): Promise<GrantSummary[]> {
-  const ids = (await readJson<string[]>(store, KEY.index(uid))) ?? []
-  const grants: GrantSummary[] = []
-  for (const id of ids) {
+  const live: Grant[] = []
+  for (const id of await indexedIds(store, browserIndex(uid))) {
     const grant = await getGrant(store, id)
-    if (!grant || !grant.active || grant.uid !== uid) continue
-    grants.push({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, ownModel: Boolean(grant.openrouter), createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt })
+    if (grant?.active && grant.uid === uid) live.push(grant)
   }
-  return grants
+  return live.sort(oldestFirst).map((grant) => ({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, ownModel: Boolean(grant.openrouter), createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt }))
 }
 
 // ---------------------------------------------------------------- tokens
@@ -455,7 +528,7 @@ export async function exchangeCode(
     dataKey.fill(0)
     return oauthError("invalid_grant", "This connection was revoked. Connect again.")
   }
-  await addToIndex(store, grant.uid, grant.id)
+  await addToIndex(store, browserIndex(grant.uid), grant.id)
   // A client that completed an exchange is in real use: its registration now keeps the long TTL.
   const client = await getClient(store, record.clientId)
   if (client) await writeJson(store, KEY.client(client.client_id), client, TTL.clientSeconds)
