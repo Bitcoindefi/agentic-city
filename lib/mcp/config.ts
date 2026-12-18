@@ -1,4 +1,5 @@
 import { readCaps, usdcToMicro, type OrchestratorCaps } from "@/lib/orchestration/budget"
+import { hostedConnection } from "@/lib/orchestration/hosted-model"
 
 // The remote MCP server of Agentic City: what it is called, where its OAuth endpoints live,
 // how long its tokens last and how much an MCP client may spend by default.
@@ -69,6 +70,15 @@ export function hostedHiresPerDay(env: Record<string, string | undefined> = proc
   const raw = env.MCP_HOSTED_MAX_HIRES_PER_DAY?.trim()
   if (!raw || !/^\d+$/.test(raw)) return DEFAULT_HOSTED_MAX_HIRES_PER_DAY
   return Number.parseInt(raw, 10)
+}
+
+/**
+ * True when the city's hosted model can answer MCP hires: it is configured (MCP_AGENT_API_KEY)
+ * and the daily ceiling is above 0. With MCP_HOSTED_MAX_HIRES_PER_DAY=0 it is off, so grants
+ * without OpenRouter are told to connect it instead of being promised a model that never answers.
+ */
+export function hostedModelOffered(env: Record<string, string | undefined> = process.env): boolean {
+  return hostedConnection(env) !== null && hostedHiresPerDay(env) > 0
 }
 
 /** Cap for one grant: the configured default, never above the browser's daily cap. */

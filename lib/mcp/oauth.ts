@@ -79,6 +79,7 @@ type TokenRecord = { grantId: string; clientId: string; scopes: McpScope[]; reso
 const KEY = {
   client: (id: string) => `mcp:client:${id}`,
   grant: (id: string) => `mcp:grant:${id}`,
+  revoked: (id: string) => `mcp:grant-revoked:${id}`,
   index: (uid: string) => `mcp:grants:${uid}`,
   code: (hash: string) => `mcp:code:${hash}`,
   codeUsed: (hash: string) => `mcp:code-used:${hash}`,
@@ -315,10 +316,44 @@ export function successRedirect(redirectUri: string, code: string, state: string
   return url.toString()
 }
 
+const GRANT_ID = /^[0-9a-f]{32}$/
+
+/**
+ * A revoked grant leaves a tombstone that outlives any copy of the grant a concurrent write could
+ * put back (every grant write uses at most TTL.grantSeconds), so a revocation always sticks.
+ */
+const REVOKED_TTL_SECONDS = TTL.grantSeconds + 24 * 60 * 60
+
+async function isRevoked(store: KvStore, grantId: string): Promise<boolean> {
+  return (await store.get(KEY.revoked(grantId))) !== null
+}
+
 export async function getGrant(store: KvStore, grantId: string): Promise<Grant | null> {
-  if (!/^[0-9a-f]{32}$/.test(grantId)) return null
+  if (!GRANT_ID.test(grantId)) return null
   const grant = await readJson<Grant>(store, KEY.grant(grantId))
-  return grant?.v === 1 ? grant : null
+  if (grant?.v !== 1) return null
+  // A copy written back by a write that raced a revocation is never served.
+  return (await isRevoked(store, grantId)) ? null : grant
+}
+
+/**
+ * Writes an existing grant back (activation, refresh) unless it was revoked meanwhile. The
+ * tombstone is checked again after the write: eraseGrant writes its tombstone before it deletes,
+ * so either this check sees the tombstone and deletes the copy, or the revocation's delete lands
+ * after this write and removes it. Returns false when the grant was revoked.
+ */
+async function writeLiveGrant(store: KvStore, grant: Grant): Promise<boolean> {
+  if (await isRevoked(store, grant.id)) return false
+  await writeJson(store, KEY.grant(grant.id), grant, TTL.grantSeconds)
+  if (!(await isRevoked(store, grant.id))) return true
+  await store.del(KEY.grant(grant.id))
+  return false
+}
+
+/** Tombstone first, then delete: the order writeLiveGrant relies on. */
+async function eraseGrant(store: KvStore, grantId: string): Promise<void> {
+  await store.set(KEY.revoked(grantId), "1", REVOKED_TTL_SECONDS)
+  await store.del(KEY.grant(grantId))
 }
 
 async function addToIndex(store: KvStore, uid: string, grantId: string): Promise<void> {
@@ -327,19 +362,24 @@ async function addToIndex(store: KvStore, uid: string, grantId: string): Promise
   // Past the limit, the oldest connection is revoked rather than kept forever.
   while (next.length > MAX_GRANTS_PER_BROWSER) {
     const oldest = next.shift() as string
-    await store.del(KEY.grant(oldest))
+    if (GRANT_ID.test(oldest)) await eraseGrant(store, oldest)
   }
   await writeJson(store, KEY.index(uid), next, TTL.grantSeconds * 3)
 }
 
 /**
  * Deletes a grant with everything sealed in it (the wallet seed and the OpenRouter key). Tokens of
- * a deleted grant stop working at once.
+ * a deleted grant stop working at once, and the revocation sticks: a refresh or code exchange
+ * already in flight cannot write the grant back (see writeLiveGrant).
+ * With `uid`, only that browser's own grant is revoked. Without it (the server revoking after a
+ * reused code or refresh token) the tombstone is written even when the grant is already gone.
  */
 export async function revokeGrant(store: KvStore, grantId: string, uid?: string): Promise<boolean> {
+  if (!GRANT_ID.test(grantId)) return false
   const grant = await getGrant(store, grantId)
-  if (!grant || (uid !== undefined && grant.uid !== uid)) return false
-  await store.del(KEY.grant(grantId))
+  if (uid !== undefined && (!grant || grant.uid !== uid)) return false
+  await eraseGrant(store, grantId)
+  if (!grant) return false
   const ids = (await readJson<string[]>(store, KEY.index(grant.uid))) ?? []
   await writeJson(store, KEY.index(grant.uid), ids.filter((id) => id !== grantId), TTL.grantSeconds * 3)
   return true
@@ -411,7 +451,10 @@ export async function exchangeCode(
   if (!dataKey) return oauthError("invalid_grant", "The approval could not be opened. Connect again.")
 
   const active: Grant = { ...grant, active: true, refreshedAt: now.toISOString() }
-  await writeJson(store, KEY.grant(grant.id), active, TTL.grantSeconds)
+  if (!(await writeLiveGrant(store, active))) {
+    dataKey.fill(0)
+    return oauthError("invalid_grant", "This connection was revoked. Connect again.")
+  }
   await addToIndex(store, grant.uid, grant.id)
   // A client that completed an exchange is in real use: its registration now keeps the long TTL.
   const client = await getClient(store, record.clientId)
@@ -463,7 +506,10 @@ export async function refreshTokens(
   const dataKey = unwrapDataKey(record.wrapped, token, grant.id, "refresh")
   if (!dataKey) return oauthError("invalid_grant", "The connection could not be opened. Connect again.")
   const touched: Grant = { ...grant, refreshedAt: now.toISOString() }
-  await writeJson(store, KEY.grant(grant.id), touched, TTL.grantSeconds)
+  if (!(await writeLiveGrant(store, touched))) {
+    dataKey.fill(0)
+    return oauthError("invalid_grant", "This connection was revoked. Connect again.")
+  }
   try {
     return await issueTokens(store, touched, dataKey, scopes, record.resource, now)
   } finally {

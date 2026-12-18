@@ -350,6 +350,106 @@ describe("MCP OAuth", () => {
       const list = await listGrants(store, UID)
       expect(list).toHaveLength(MAX_GRANTS_PER_BROWSER)
       expect(list.some((grant) => grant.id === first.grant.id)).toBe(false)
+      expect((await authenticateAccessToken(store, first.tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      // The evicted grant stays revoked even if its client refreshes right then.
+      expect((await refreshTokens(store, { refreshToken: first.tokens.refresh_token, clientId: first.client.client_id }, ORIGIN, now())).ok).toBe(false)
+      expect(await store.get(`mcp:grant:${first.grant.id}`)).toBeNull()
+    })
+  })
+
+  describe("revocation racing a refresh or an exchange", () => {
+    type Hook = { op: "get" | "set"; key: string; when: "before" | "after"; run: () => Promise<unknown> }
+    /** The same store, except that one read or write of `key` also runs `run` right before or after it. */
+    function racing(inner: KvStore, hook: Hook): KvStore {
+      let fired = false
+      const fire = async (op: Hook["op"], key: string, when: Hook["when"]) => {
+        if (fired || op !== hook.op || key !== hook.key || when !== hook.when) return
+        fired = true
+        await hook.run()
+      }
+      return {
+        async get(key) {
+          await fire("get", key, "before")
+          const value = await inner.get(key)
+          await fire("get", key, "after")
+          return value
+        },
+        async set(key, value, ttl, options) {
+          await fire("set", key, "before")
+          const result = await inner.set(key, value, ttl, options)
+          await fire("set", key, "after")
+          return result
+        },
+        del: (key) => inner.del(key),
+        incr: (key, ttl) => inner.incr(key, ttl),
+        decr: (key) => inner.decr(key),
+      }
+    }
+
+    // Every interleaving of the person's "Desconectar" with a refresh already in flight: right
+    // after the refresh read the grant, after it checked the tombstone, just before its write
+    // (tombstone and delete both land first), and just after its write.
+    const windows: Array<{ name: string; hook: (id: string) => Omit<Hook, "run"> }> = [
+      { name: "after the grant is read", hook: (id) => ({ op: "get", key: `mcp:grant:${id}`, when: "after" }) },
+      { name: "after the tombstone check", hook: (id) => ({ op: "get", key: `mcp:grant-revoked:${id}`, when: "after" }) },
+      { name: "just before the grant is written back", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "before" }) },
+      { name: "just after the grant is written back", hook: (id) => ({ op: "set", key: `mcp:grant:${id}`, when: "after" }) },
+    ]
+
+    for (const window of windows) {
+      it(`a revoke ${window.name} sticks: the sealed seed and OpenRouter key are gone`, async () => {
+        const key = "sk-or-v1-abcdefghijklmnop"
+        const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: key })
+        let revoked: boolean | null = null
+        const raced = racing(store, { ...window.hook(grant.id), run: async () => { revoked = await revokeGrant(store, grant.id, UID) } })
+        const result = await refreshTokens(raced, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+        expect(revoked).toBe(true)
+        expect(result).toMatchObject({ ok: false, error: "invalid_grant" })
+        expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+        expect(await getGrant(store, grant.id)).toBeNull()
+        expect(await listGrants(store, UID)).toEqual([])
+        expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      })
+    }
+
+    it("a revoke right after a refresh also ends the tokens that refresh issued", async () => {
+      const { client, tokens, grant } = await connectGrant(store, { now: now(), openrouterKey: "sk-or-v1-abcdefghijklmnop" })
+      const fresh = await refreshTokens(store, { refreshToken: tokens.refresh_token, clientId: client.client_id }, ORIGIN, now())
+      if (!fresh.ok) throw new Error("refresh failed")
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      const auth = await authenticateAccessToken(store, fresh.body.access_token, ORIGIN, now())
+      expect(auth.ok).toBe(false)
+      expect((await refreshTokens(store, { refreshToken: fresh.body.refresh_token, clientId: client.client_id }, ORIGIN, now())).ok).toBe(false)
+    })
+
+    it("a grant whose record was written back after its revocation is never served", async () => {
+      const { tokens, grant } = await connectGrant(store, { now: now() })
+      const stale = await store.get(`mcp:grant:${grant.id}`)
+      expect(await revokeGrant(store, grant.id, UID)).toBe(true)
+      // A writer that ignored the tombstone (an older deployment, say) puts the record back.
+      await store.set(`mcp:grant:${grant.id}`, stale as string, TTL.grantSeconds)
+      expect(await getGrant(store, grant.id)).toBeNull()
+      expect((await authenticateAccessToken(store, tokens.access_token, ORIGIN, now())).ok).toBe(false)
+      // The tombstone outlives any copy a write could put back.
+      clock += (TTL.grantSeconds + 1) * 1000
+      expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+    })
+
+    it("a code redeemed twice at once: the second redemption's revoke beats the first one's activation", async () => {
+      const client = await newClient(store)
+      const { verifier, challenge } = pkcePair()
+      const check = await checkAuthorizeRequest(store, authorizeParams(client, challenge), ORIGIN)
+      if (!check.ok) throw new Error("bad request")
+      const wallet = await createAgentWallet(UID)
+      const { code, grant } = await approveAuthorization(store, { request: check.request, client, uid: UID, wallet, capMicro: 100_000, team: [], openrouterKey: "sk-or-v1-abcdefghijklmnop" }, now())
+      const input = { code, codeVerifier: verifier, redirectUri: REDIRECT, clientId: client.client_id }
+      let second: unknown = null
+      const raced = racing(store, { op: "set", key: `mcp:grant:${grant.id}`, when: "before", run: async () => { second = await exchangeCode(store, input, ORIGIN, now()) } })
+      const first = await exchangeCode(raced, input, ORIGIN, now())
+      expect(second).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(first).toMatchObject({ ok: false, error: "invalid_grant" })
+      expect(await store.get(`mcp:grant:${grant.id}`)).toBeNull()
+      expect(await listGrants(store, UID)).toEqual([])
     })
   })
 

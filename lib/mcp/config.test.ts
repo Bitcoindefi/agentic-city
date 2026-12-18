@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { authorizationServerMetadata, clampGrantCap, CONNECT_HIRE_SECTION_PATH, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
+import { authorizationServerMetadata, clampGrantCap, CONNECT_HIRE_SECTION_PATH, DEFAULT_HOSTED_MAX_HIRES_PER_DAY, defaultGrantCapMicro, hostedHiresPerDay, hostedModelOffered, parseScopes, protectedResourceMetadata, publicOrigin } from "@/lib/mcp/config"
+import { createMcpDeps } from "@/lib/mcp/deps"
 import { errorRedirect, successRedirect } from "@/lib/mcp/oauth"
 import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
 import { resolveTarget } from "@/lib/orchestration/handoff"
@@ -100,5 +101,26 @@ describe("MCP roster", () => {
     expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })).toBe(0)
     expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "-3" })).toBe(DEFAULT_HOSTED_MAX_HIRES_PER_DAY)
     expect(hostedHiresPerDay({ MCP_HOSTED_MAX_HIRES_PER_DAY: "lots" })).toBe(DEFAULT_HOSTED_MAX_HIRES_PER_DAY)
+  })
+
+  it("offers the hosted model only when it is configured and its daily ceiling is above 0", () => {
+    const key = { MCP_AGENT_API_KEY: "fake-hosted-key-123456" }
+    expect(hostedModelOffered({})).toBe(false)
+    expect(hostedModelOffered(key)).toBe(true)
+    expect(hostedModelOffered({ ...key, MCP_HOSTED_MAX_HIRES_PER_DAY: "5" })).toBe(true)
+    // 0 turns it off: no hosted promise on the consent page, wallet_status or hire_agent.
+    expect(hostedModelOffered({ ...key, MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })).toBe(false)
+    expect(hostedModelOffered({ MCP_HOSTED_MAX_HIRES_PER_DAY: "5" })).toBe(false)
+  })
+
+  it("wires hostedReady off when the hosted ceiling is 0, so grants without OpenRouter get the no-model answer", () => {
+    const uid = "a".repeat(32)
+    const url = "http://localhost:3919/api/mcp"
+    const key = { MCP_AGENT_API_KEY: "fake-hosted-key-123456" }
+    expect(createMcpDeps(url, uid, { ...key }).hostedReady).toBe(true)
+    const off = createMcpDeps(url, uid, { ...key, MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })
+    expect(off.hostedReady).toBe(false)
+    expect(off.hostedHiresPerDay).toBe(0)
+    expect(createMcpDeps(url, uid, {}).hostedReady).toBe(false)
   })
 })

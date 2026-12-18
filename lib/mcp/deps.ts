@@ -1,10 +1,9 @@
 import { createWalletRpc, serverRpcUrl } from "@/lib/agent-wallet/chain"
-import { hostedHiresPerDay, publicOrigin } from "@/lib/mcp/config"
+import { hostedHiresPerDay, hostedModelOffered, publicOrigin } from "@/lib/mcp/config"
 import { createPublicToolDeps } from "@/lib/mcp/public-deps"
 import type { McpToolDeps } from "@/lib/mcp/server"
 import { readCaps, usdcToMicro } from "@/lib/orchestration/budget"
 import { hireBaseUrl } from "@/lib/orchestration/deps"
-import { hostedConnection } from "@/lib/orchestration/hosted-model"
 import { createOrchestratorFetch } from "@/lib/orchestration/wallet"
 import { getKvStore } from "@/lib/security/kv-store"
 import { getIdentityStatus } from "@/lib/solana/agent-identity"
@@ -23,7 +22,8 @@ export function createMcpDeps(requestUrl: string, uid: string, env: Record<strin
     priceMicro,
     rpc: createWalletRpc(rpcUrl),
     paidFetchFor: (signer) => createOrchestratorFetch(signer, { maxAtomic: BigInt(priceMicro), rpcUrl }),
-    hostedReady: Boolean(hostedConnection(env)),
+    // A ceiling of 0 means no hosted model at all, not one that is "full until tomorrow".
+    hostedReady: hostedModelOffered(env),
     hostedHiresPerDay: hostedHiresPerDay(env),
     ownerTag: browserOwner(uid)?.tag ?? null,
     reputation: (agentId, ownerTag) => getIdentityStatus({ id: agentId, ownerTag }),

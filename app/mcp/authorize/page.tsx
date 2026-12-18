@@ -1,12 +1,11 @@
 import { readAgentWallet } from "@/lib/agent-wallet/cookie"
 import { ConsentForm } from "@/components/mcp/consent-form"
 import { readOpenRouterConnection } from "@/lib/connections/openrouter"
-import { GRANT_CAP_CHOICES, SCOPE_LABELS, defaultGrantCapMicro, publicOrigin } from "@/lib/mcp/config"
+import { GRANT_CAP_CHOICES, SCOPE_LABELS, defaultGrantCapMicro, hostedModelOffered, publicOrigin } from "@/lib/mcp/config"
 import { checkAuthorizeRequest } from "@/lib/mcp/oauth"
 import { pageRequest } from "@/lib/mcp/page-request"
 import { DEFAULT_OPENROUTER_MODEL } from "@/lib/mcp/roster"
 import { microToUsdc, readCaps, usdcToMicro } from "@/lib/orchestration/budget"
-import { hostedConnection } from "@/lib/orchestration/hosted-model"
 import { getKvStore } from "@/lib/security/kv-store"
 import { AGENT_TASK_PRICE } from "@/lib/solana/payment-constants"
 
@@ -55,7 +54,7 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
   const price = microToUsdc(usdcToMicro(AGENT_TASK_PRICE) ?? 10_000)
   // Who will answer the hires: the person's OpenRouter login, else the city's hosted model.
   const ownModel = Boolean(readOpenRouterConnection(req))
-  const hostedModel = !ownModel && Boolean(hostedConnection())
+  const hostedModel = !ownModel && hostedModelOffered()
   const loginFailed = raw.openrouter === "error"
   // The OpenRouter login comes back to this same consent page (same request, same PKCE challenge).
   const back = new URLSearchParams(params)
@@ -80,7 +79,7 @@ export default async function AuthorizePage({ searchParams }: PageProps) {
           <p>
             {hostedModel
               ? "Todavía no conectaste OpenRouter: por ahora responde el modelo de la ciudad, que pone el operador con un límite diario."
-              : "Todavía no conectaste OpenRouter y esta ciudad no ofrece un modelo propio: el cliente va a poder ver tus agentes y tu wallet, pero no contratar hasta que lo conectes."}
+              : "Todavía no conectaste OpenRouter y esta ciudad no ofrece un modelo propio: el cliente va a poder ver tus agentes y tu wallet, pero no contratar. Conectá OpenRouter acá antes de aprobar; si lo conectás después, vas a tener que volver a conectar este cliente."}
           </p>
           {loginFailed ? <p role="alert" className="text-xs text-rose-200">No se pudo conectar OpenRouter. Probá de nuevo.</p> : null}
           <a href={loginHref} className="inline-flex min-h-10 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15">Conectar OpenRouter con tu cuenta</a>

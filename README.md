@@ -142,7 +142,7 @@ there).
 | --- | --- |
 | `BETTER_AUTH_SECRET` (or `CONNECTIONS_SECRET`) | Server secret for tokens, wallet-key wrapping and the owner attestation |
 | `MCP_AGENT_MODEL`, `MCP_AGENT_PROVIDER`, `MCP_AGENT_API_KEY` | Hosted fallback model for MCP hires without the person's OpenRouter (only the key turns it on) |
-| `MCP_HOSTED_MAX_HIRES_PER_DAY` | Server-wide hosted hires per UTC day (default 200, `0` stops them) |
+| `MCP_HOSTED_MAX_HIRES_PER_DAY` | Server-wide hosted hires per UTC day (default 200; `0` turns the hosted model off) |
 | `MCP_GRANT_MAX_USDC_PER_DAY` | Default daily cap per connection |
 | `MCP_PUBLIC_ORIGIN` | Public origin used in OAuth metadata and in the addresses the tools give. Leave it unset while several aliases serve the app, so each request uses its own origin |
 
