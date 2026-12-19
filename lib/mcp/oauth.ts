@@ -8,7 +8,9 @@ import {
   newId,
   newToken,
   openGrantSecret,
+  openPendingSecret,
   sealGrantSecret,
+  sealPendingSecret,
   tokenHash,
   unwrapDataKey,
   verifyPkce,
@@ -16,6 +18,7 @@ import {
   type Sealed,
 } from "@/lib/mcp/crypto"
 import type { McpAgent } from "@/lib/mcp/roster"
+import { browserOwner, isOwnerTag, type AgentOwner } from "@/lib/solana/agent-owner"
 import { SOLANA_DEVNET_NETWORK } from "@/lib/solana/payment-constants"
 
 // The OAuth 2.1 authorization server behind the MCP endpoint, on top of the shared KV store:
@@ -49,8 +52,18 @@ export type McpClient = {
 export type Grant = {
   v: 1
   id: string
-  /** The browser id (ac_uid) that approved this client. */
+  /**
+   * The browser id (ac_uid) that approved this client. The agents' wallet and the per-browser
+   * daily spend stay with it, even when a Google account owns the grant (as in the chat).
+   */
   uid: string
+  /**
+   * Who owns the grant, resolved at consent like the chat does: the Google account when the person
+   * was signed in, else the browser. Only the keyed owner tag is kept, never an email. It scopes
+   * owner attestation and 8004 reputation, and a Google owner may list and revoke the grant from
+   * any browser. Grants approved before this field existed have none: see grantOwner().
+   */
+  owner?: AgentOwner
   clientId: string
   clientName: string
   redirectHost: string
@@ -64,8 +77,9 @@ export type Grant = {
   /** The wallet seed, encrypted under the grant's data key (see lib/mcp/crypto.ts). */
   wallet: Sealed
   /**
-   * The person's OpenRouter login key (from their OpenRouter connection at consent), encrypted
-   * under the same data key. Hires answer with it; absent when they had not connected OpenRouter.
+   * The person's OpenRouter login key, encrypted under the same data key. Sealed at consent when
+   * they had connected OpenRouter, or later from /connect through a pending hand-off (see
+   * setPendingOpenRouterKey). Hires answer with it; absent when they never handed one over.
    */
   openrouter?: Sealed
   active: boolean
@@ -80,12 +94,19 @@ const KEY = {
   client: (id: string) => `mcp:client:${id}`,
   grant: (id: string) => `mcp:grant:${id}`,
   revoked: (id: string) => `mcp:grant-revoked:${id}`,
-  index: (uid: string) => `mcp:grants:${uid}`,
+  /**
+   * Grant ids of a browser as a JSON array, the only index 54eb3b7 reads. Still read (unioned with
+   * the set) and kept up to date as a mirror, so a rollback to 54eb3b7 keeps listing and revoking
+   * every grant: see updateLegacyIndex. Drop the mirror once no rollback target reads it.
+   */
+  legacyIndex: (uid: string) => `mcp:grants:${uid}`,
   code: (hash: string) => `mcp:code:${hash}`,
   codeUsed: (hash: string) => `mcp:code-used:${hash}`,
   access: (hash: string) => `mcp:at:${hash}`,
   refresh: (hash: string) => `mcp:rt:${hash}`,
   refreshUsed: (hash: string) => `mcp:rt-used:${hash}`,
+  /** An OpenRouter key handed to an approved grant from /connect, waiting for its next request. */
+  pendingOpenRouter: (id: string) => `mcp:grant-or-pending:${id}`,
 }
 
 async function readJson<T>(store: KvStore, key: string): Promise<T | null> {
@@ -250,6 +271,8 @@ export async function approveAuthorization(
     openrouterKey?: string | null
     /** CAIP-2 network of the agents' wallet (Solana devnet by default). */
     network?: string
+    /** The owner resolved at consent (Google when signed in, else this browser). */
+    owner?: AgentOwner | null
   },
   now: Date = new Date(),
 ): Promise<{ code: string; grant: Grant }> {
@@ -265,10 +288,12 @@ export async function approveAuthorization(
     openrouter = sealGrantSecret(dataKey, keyBytes, grantId, "openrouter")
     keyBytes.fill(0)
   }
+  const owner = validOwner(input.owner)
   const grant: Grant = {
     v: 1,
     id: grantId,
     uid: input.uid,
+    ...(owner ? { owner } : {}),
     clientId: input.client.client_id,
     clientName: input.client.client_name,
     redirectHost: redirectHost(input.request.redirectUri),
@@ -297,6 +322,26 @@ export async function approveAuthorization(
   await writeJson(store, KEY.code(tokenHash(code)), record, TTL.codeSeconds)
   dataKey.fill(0)
   return { code, grant }
+}
+
+function validOwner(value: unknown): AgentOwner | null {
+  if (!value || typeof value !== "object") return null
+  const { kind, tag } = value as Record<string, unknown>
+  return (kind === "google" || kind === "browser") && isOwnerTag(tag) ? { kind, tag } : null
+}
+
+/**
+ * The owner a grant attests and scopes reputation with: the one stored at consent, or for a grant
+ * approved before owners were stored, the browser that approved it. Null without an owner secret.
+ */
+export function grantOwner(grant: Pick<Grant, "uid" | "owner">): AgentOwner | null {
+  return validOwner(grant.owner) ?? browserOwner(grant.uid)
+}
+
+/** The Google owner tag of a grant, or null when only its browser owns it. */
+function googleTagOf(grant: Pick<Grant, "owner">): string | null {
+  const owner = validOwner(grant.owner)
+  return owner?.kind === "google" ? owner.tag : null
 }
 
 export function redirectHost(uri: string): string {
@@ -350,39 +395,268 @@ async function writeLiveGrant(store: KvStore, grant: Grant): Promise<boolean> {
   return false
 }
 
-/** Tombstone first, then delete: the order writeLiveGrant relies on. */
+/**
+ * Tombstone first, then delete: the order writeLiveGrant and setPendingOpenRouterKey rely on. The
+ * OpenRouter key waiting for the grant goes with it.
+ */
 async function eraseGrant(store: KvStore, grantId: string): Promise<void> {
   await store.set(KEY.revoked(grantId), "1", REVOKED_TTL_SECONDS)
   await store.del(KEY.grant(grantId))
+  await store.del(KEY.pendingOpenRouter(grantId))
 }
 
-async function addToIndex(store: KvStore, uid: string, grantId: string): Promise<void> {
-  const ids = (await readJson<string[]>(store, KEY.index(uid))) ?? []
-  const next = [...ids.filter((id) => id !== grantId), grantId]
-  // Past the limit, the oldest connection is revoked rather than kept forever.
-  while (next.length > MAX_GRANTS_PER_BROWSER) {
-    const oldest = next.shift() as string
-    if (GRANT_ID.test(oldest)) await eraseGrant(store, oldest)
+// ---------------------------------------------------------------- per-owner grant index
+
+/**
+ * Who a grant is listed under. Every grant is listed under the browser (ac_uid) that approved it;
+ * a grant owned by a Google account is also listed under that account's owner tag, so it can be
+ * seen and revoked from any browser signed into the account. The key carries the owner's kind, so
+ * the two never share a key.
+ */
+export type GrantIndexOwner = { kind: "browser" | "google"; id: string }
+
+/**
+ * The owner's grant ids, kept as a Redis set so that concurrent code exchanges never drop one
+ * another's id. A new key on purpose: the legacy JSON string under KEY.legacyIndex would make
+ * SADD fail with WRONGTYPE.
+ */
+export function indexKey(owner: GrantIndexOwner): string {
+  return `mcp:grantset:${owner.kind}:${owner.id}`
+}
+
+const browserIndex = (uid: string): GrantIndexOwner => ({ kind: "browser", id: uid })
+const googleIndex = (tag: string): GrantIndexOwner => ({ kind: "google", id: tag })
+
+/** Every index a grant is listed under: its browser and, when it has one, its Google owner. */
+function indexesOf(grant: Pick<Grant, "uid" | "owner">): GrantIndexOwner[] {
+  const google = googleTagOf(grant)
+  return google ? [browserIndex(grant.uid), googleIndex(google)] : [browserIndex(grant.uid)]
+}
+
+/**
+ * Outlives the grants it lists: SADD refreshes it when a grant is added, and every token refresh
+ * lists the grant again (relistGrant), so a grant kept alive by refreshes never outlives its entry.
+ */
+const INDEX_TTL_SECONDS = TTL.grantSeconds * 3
+
+/** The ids in a browser's legacy JSON index (empty when there is none or it does not parse). */
+async function readLegacyIndex(store: KvStore, uid: string): Promise<string[]> {
+  const raw = await store.get(KEY.legacyIndex(uid))
+  if (raw === null) return []
+  let parsed: unknown = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    // A corrupt legacy index lists nothing.
   }
-  await writeJson(store, KEY.index(uid), next, TTL.grantSeconds * 3)
+  return Array.isArray(parsed) ? [...new Set(parsed.filter((id): id is string => typeof id === "string" && GRANT_ID.test(id)))] : []
+}
+
+/**
+ * Keeps the legacy JSON index in step with the set, in 54eb3b7's format (oldest first, at most
+ * MAX_GRANTS_PER_BROWSER ids), so that a rollback still lists and revokes every grant of the
+ * browser. It is a mirror only: this build reads the set and the legacy array together, so an id a
+ * concurrent write drops from the array is still listed through the set. Never created just to
+ * remove an id.
+ */
+async function updateLegacyIndex(store: KvStore, uid: string, change: { add?: string; remove?: string[] }): Promise<void> {
+  const raw = await store.get(KEY.legacyIndex(uid))
+  if (raw === null && !change.add) return
+  const removed = new Set([...(change.remove ?? []), ...(change.add ? [change.add] : [])])
+  const kept = (await readLegacyIndex(store, uid)).filter((id) => !removed.has(id))
+  const next = (change.add ? [...kept, change.add] : kept).slice(-MAX_GRANTS_PER_BROWSER)
+  await writeJson(store, KEY.legacyIndex(uid), next, INDEX_TTL_SECONDS)
+}
+
+/** Every grant id listed for the owner (the set plus, for a browser, its legacy index), deduped. */
+async function indexedIds(store: KvStore, owner: GrantIndexOwner): Promise<string[]> {
+  const legacy = owner.kind === "browser" ? await readLegacyIndex(store, owner.id) : []
+  const members = await store.smembers(indexKey(owner))
+  return [...new Set([...legacy, ...members])].filter((id) => GRANT_ID.test(id))
+}
+
+const oldestFirst = (a: Grant, b: Grant) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
+
+/**
+ * Lists a grant under its owner. Past the per-owner limit the oldest connections (by createdAt)
+ * are revoked rather than kept forever; the grant being added always stays. A set has no order,
+ * so the listed grants are read: ids whose grant is gone (expired or revoked) are dropped first.
+ * Ids still only in a browser's legacy index count towards the limit too. Returns the ids it
+ * dropped (gone or evicted), for the legacy mirror.
+ */
+async function addToIndex(store: KvStore, owner: GrantIndexOwner, grantId: string): Promise<string[]> {
+  const key = indexKey(owner)
+  await store.sadd(key, grantId, INDEX_TTL_SECONDS)
+  const legacy = owner.kind === "browser" ? await readLegacyIndex(store, owner.id) : []
+  const ids = [...new Set([...legacy, ...(await store.smembers(key))])]
+  if (ids.length <= MAX_GRANTS_PER_BROWSER) return []
+  const live: Grant[] = []
+  const dropped: string[] = []
+  for (const id of ids) {
+    const grant = GRANT_ID.test(id) ? await getGrant(store, id) : null
+    if (grant?.active) {
+      live.push(grant)
+    } else {
+      await store.srem(key, id)
+      dropped.push(id)
+    }
+  }
+  const excess = live.length - MAX_GRANTS_PER_BROWSER
+  if (excess <= 0) return dropped
+  const evicted = live.filter((grant) => grant.id !== grantId).sort(oldestFirst).slice(0, excess)
+  for (const grant of evicted) {
+    await eraseGrant(store, grant.id)
+    await store.srem(key, grant.id)
+    dropped.push(grant.id)
+  }
+  return dropped
+}
+
+/**
+ * Lists a grant again under every index it belongs to, which also refreshes each set's TTL (SADD
+ * is idempotent). Run on every token refresh. Best effort: a failure only skips this refresh.
+ */
+async function relistGrant(store: KvStore, grant: Grant): Promise<void> {
+  try {
+    for (const owner of indexesOf(grant)) await store.sadd(indexKey(owner), grant.id, INDEX_TTL_SECONDS)
+  } catch {
+    // The next refresh tries again; the set still lives INDEX_TTL_SECONDS from its last refresh.
+  }
+}
+
+/** Unlists a grant from every index it is in (its browser's set and legacy index, its Google owner's set). */
+async function removeFromIndexes(store: KvStore, grant: Grant): Promise<void> {
+  for (const owner of indexesOf(grant)) await store.srem(indexKey(owner), grant.id)
+  await updateLegacyIndex(store, grant.uid, { remove: [grant.id] })
+}
+
+/**
+ * Who is looking at the connected clients: this browser's id (null when it has none yet) and,
+ * when the person is signed in with Google, the account's owner tag.
+ */
+export type GrantViewer = { uid: string | null; googleTag?: string | null }
+
+/** A grant may be listed and revoked from the browser that approved it, or by its Google owner. */
+function viewerOwns(grant: Grant, viewer: GrantViewer): boolean {
+  if (viewer.uid && grant.uid === viewer.uid) return true
+  const google = googleTagOf(grant)
+  return Boolean(google && viewer.googleTag && google === viewer.googleTag)
 }
 
 /**
  * Deletes a grant with everything sealed in it (the wallet seed and the OpenRouter key). Tokens of
  * a deleted grant stop working at once, and the revocation sticks: a refresh or code exchange
  * already in flight cannot write the grant back (see writeLiveGrant).
- * With `uid`, only that browser's own grant is revoked. Without it (the server revoking after a
- * reused code or refresh token) the tombstone is written even when the grant is already gone.
+ * With a `viewer`, only a grant that viewer owns is revoked (see viewerOwns). Without one (the
+ * server revoking after a reused code or refresh token) the tombstone is written even when the
+ * grant is already gone.
  */
-export async function revokeGrant(store: KvStore, grantId: string, uid?: string): Promise<boolean> {
+export async function revokeGrant(store: KvStore, grantId: string, viewer?: GrantViewer): Promise<boolean> {
   if (!GRANT_ID.test(grantId)) return false
   const grant = await getGrant(store, grantId)
-  if (uid !== undefined && (!grant || grant.uid !== uid)) return false
+  if (viewer !== undefined && (!grant || !viewerOwns(grant, viewer))) return false
   await eraseGrant(store, grantId)
   if (!grant) return false
-  const ids = (await readJson<string[]>(store, KEY.index(grant.uid))) ?? []
-  await writeJson(store, KEY.index(grant.uid), ids.filter((id) => id !== grantId), TTL.grantSeconds * 3)
+  await removeFromIndexes(store, grant)
   return true
+}
+
+// ---------------------------------------------------------------- OpenRouter hand-off after consent
+
+/** A pending OpenRouter key: sealed under the server secret and the grant id (sealPendingSecret). */
+type PendingOpenRouter = { v: 1; sealed: Sealed; createdAt: string }
+
+/**
+ * Hands the person's OpenRouter key to a client they already approved, from /connect. The browser
+ * never holds the client's token, so it cannot seal under the grant's data key: the key waits in
+ * a pending record (sealed under the server secret and the grant id, TTL.pendingOpenRouterSeconds)
+ * until the client's next request moves it into the grant (absorbPendingOpenRouter). At rest it has
+ * the protection of the sealed OpenRouter cookie it was copied from, and it lives only until then.
+ * A grant that already has a key gets the new one (the person logged in to OpenRouter again).
+ * Only a live, active grant the viewer owns (the same rule as revokeGrant) is accepted. A record
+ * that lands after a revocation is deleted again: the tombstone is checked after the write, and
+ * eraseGrant deletes the record after writing the tombstone.
+ */
+export async function setPendingOpenRouterKey(store: KvStore, grantId: string, viewer: GrantViewer, openrouterKey: string, now: Date = new Date()): Promise<boolean> {
+  if (!GRANT_ID.test(grantId) || typeof openrouterKey !== "string" || openrouterKey.length < 8) return false
+  const grant = await getGrant(store, grantId)
+  if (!grant?.active || !viewerOwns(grant, viewer)) return false
+  const keyBytes = Buffer.from(openrouterKey, "utf8")
+  let record: PendingOpenRouter
+  try {
+    record = { v: 1, sealed: sealPendingSecret(keyBytes, grantId, "openrouter"), createdAt: now.toISOString() }
+  } finally {
+    keyBytes.fill(0)
+  }
+  await writeJson(store, KEY.pendingOpenRouter(grantId), record, TTL.pendingOpenRouterSeconds)
+  if (!(await isRevoked(store, grantId))) return true
+  await store.del(KEY.pendingOpenRouter(grantId))
+  return false
+}
+
+/** A pending OpenRouter key as read from the store: its raw record, and the key sealed for the grant. */
+type PendingTake = { raw: string; openrouter: Sealed }
+
+/**
+ * Reads the OpenRouter key waiting for a grant and seals it under the grant's data key. Null when
+ * none waits. A record that does not open (corrupt, or the server secret changed) is dropped.
+ */
+async function takePendingOpenRouter(store: KvStore, grantId: string, dataKey: Buffer): Promise<PendingTake | null> {
+  const key = KEY.pendingOpenRouter(grantId)
+  const raw = await store.get(key)
+  if (raw === null) return null
+  let pending: PendingOpenRouter | null = null
+  try {
+    pending = JSON.parse(raw) as PendingOpenRouter
+  } catch {
+    // Corrupt: dropped below.
+  }
+  const plain = pending?.v === 1 && pending.sealed ? openPendingSecret(pending.sealed, grantId, "openrouter") : null
+  if (!plain || plain.length < 8) {
+    plain?.fill(0)
+    await store.del(key)
+    return null
+  }
+  try {
+    return { raw, openrouter: sealGrantSecret(dataKey, plain, grantId, "openrouter") }
+  } finally {
+    plain.fill(0)
+  }
+}
+
+/**
+ * Deletes the pending record once the grant holds its key, only if it is still the one read: a key
+ * handed over again meanwhile waits for the next request (a small window remains, as the store has
+ * no compare-and-delete).
+ */
+async function settlePendingOpenRouter(store: KvStore, grantId: string, taken: PendingTake): Promise<void> {
+  const key = KEY.pendingOpenRouter(grantId)
+  if ((await store.get(key)) === taken.raw) await store.del(key)
+}
+
+/**
+ * Moves a pending OpenRouter key into the grant: sealed under the data key the client's token just
+ * opened, written back through writeLiveGrant (so a revoked grant never comes back), then the
+ * pending record is deleted. Returns the grant to serve this request with, or null when the grant
+ * was revoked meanwhile.
+ * A token refresh running at the same time rewrites the grant too; it takes the pending key the
+ * same way (see refreshTokens), so whichever write lands last still carries the key.
+ */
+async function absorbPendingOpenRouter(store: KvStore, grant: Grant, dataKey: Buffer): Promise<Grant | null> {
+  const taken = await takePendingOpenRouter(store, grant.id, dataKey)
+  if (!taken) return grant
+  const updated: Grant = { ...grant, openrouter: taken.openrouter }
+  if (!(await writeLiveGrant(store, updated))) {
+    await store.del(KEY.pendingOpenRouter(grant.id))
+    return null
+  }
+  await settlePendingOpenRouter(store, grant.id, taken)
+  return updated
+}
+
+/** Whether an OpenRouter key is waiting for the grant's next request. */
+async function hasPendingOpenRouter(store: KvStore, grantId: string): Promise<boolean> {
+  return (await store.get(KEY.pendingOpenRouter(grantId))) !== null
 }
 
 export type GrantSummary = {
@@ -393,19 +667,57 @@ export type GrantSummary = {
   capMicro: number
   /** True when hires answer with the person's own OpenRouter login. */
   ownModel: boolean
+  /** True when an OpenRouter key handed over from /connect waits for the client's next request. */
+  pendingOwnModel: boolean
   createdAt: string
   lastRefreshAt: string
+  /**
+   * True when the viewer's own Google account owns it: it can be seen and revoked from any browser
+   * signed into that account.
+   */
+  google: boolean
+  /**
+   * True when a Google account owns it but not the viewer's (the viewer is signed out, or signed
+   * into another account): it is listed only because this browser approved it.
+   */
+  otherAccount: boolean
+  /** True when this browser approved it (false for a Google-owned grant from another browser). */
+  thisBrowser: boolean
 }
 
-export async function listGrants(store: KvStore, uid: string): Promise<GrantSummary[]> {
-  const ids = (await readJson<string[]>(store, KEY.index(uid))) ?? []
-  const grants: GrantSummary[] = []
+/**
+ * The viewer's live connections, oldest first: this browser's (old grants from the legacy index
+ * included) plus, when signed in with Google, the account's from any browser. Deduped.
+ */
+export async function listGrants(store: KvStore, viewer: GrantViewer): Promise<GrantSummary[]> {
+  const ids = new Set<string>()
+  if (viewer.uid) for (const id of await indexedIds(store, browserIndex(viewer.uid))) ids.add(id)
+  if (viewer.googleTag && isOwnerTag(viewer.googleTag)) for (const id of await indexedIds(store, googleIndex(viewer.googleTag))) ids.add(id)
+  const live: Grant[] = []
   for (const id of ids) {
     const grant = await getGrant(store, id)
-    if (!grant || !grant.active || grant.uid !== uid) continue
-    grants.push({ id: grant.id, clientName: grant.clientName, redirectHost: grant.redirectHost, scopes: grant.scopes, capMicro: grant.capMicro, ownModel: Boolean(grant.openrouter), createdAt: grant.createdAt, lastRefreshAt: grant.refreshedAt })
+    if (grant?.active && viewerOwns(grant, viewer)) live.push(grant)
   }
-  return grants
+  const summaries: GrantSummary[] = []
+  for (const grant of live.sort(oldestFirst)) {
+    const google = googleTagOf(grant)
+    const viewersAccount = google !== null && Boolean(viewer.googleTag) && google === viewer.googleTag
+    summaries.push({
+      id: grant.id,
+      clientName: grant.clientName,
+      redirectHost: grant.redirectHost,
+      scopes: grant.scopes,
+      capMicro: grant.capMicro,
+      ownModel: Boolean(grant.openrouter),
+      pendingOwnModel: await hasPendingOpenRouter(store, grant.id),
+      createdAt: grant.createdAt,
+      lastRefreshAt: grant.refreshedAt,
+      google: viewersAccount,
+      otherAccount: google !== null && !viewersAccount,
+      thisBrowser: Boolean(viewer.uid) && grant.uid === viewer.uid,
+    })
+  }
+  return summaries
 }
 
 // ---------------------------------------------------------------- tokens
@@ -455,7 +767,10 @@ export async function exchangeCode(
     dataKey.fill(0)
     return oauthError("invalid_grant", "This connection was revoked. Connect again.")
   }
-  await addToIndex(store, grant.uid, grant.id)
+  for (const owner of indexesOf(grant)) {
+    const dropped = await addToIndex(store, owner, grant.id)
+    if (owner.kind === "browser") await updateLegacyIndex(store, owner.id, { add: grant.id, remove: dropped })
+  }
   // A client that completed an exchange is in real use: its registration now keeps the long TTL.
   const client = await getClient(store, record.clientId)
   if (client) await writeJson(store, KEY.client(client.client_id), client, TTL.clientSeconds)
@@ -505,11 +820,29 @@ export async function refreshTokens(
   }
   const dataKey = unwrapDataKey(record.wrapped, token, grant.id, "refresh")
   if (!dataKey) return oauthError("invalid_grant", "The connection could not be opened. Connect again.")
-  const touched: Grant = { ...grant, refreshedAt: now.toISOString() }
-  if (!(await writeLiveGrant(store, touched))) {
+  // A request on the old access token may be moving a pending OpenRouter key into the grant right
+  // now (absorbPendingOpenRouter). Read the pending record first, then the grant: either the record
+  // is still there and this write takes its key too, or it is gone, which happens only after the
+  // absorb wrote the key, so the grant read next already has it. The write never drops the key.
+  let taken: PendingTake | null = null
+  try {
+    taken = await takePendingOpenRouter(store, grant.id, dataKey)
+  } catch {
+    // The key keeps waiting for the client's next request.
+  }
+  const latest = await getGrant(store, grant.id)
+  if (!latest?.active) {
     dataKey.fill(0)
     return oauthError("invalid_grant", "This connection was revoked. Connect again.")
   }
+  const touched: Grant = { ...latest, ...(taken ? { openrouter: taken.openrouter } : {}), refreshedAt: now.toISOString() }
+  if (!(await writeLiveGrant(store, touched))) {
+    dataKey.fill(0)
+    if (taken) await store.del(KEY.pendingOpenRouter(grant.id))
+    return oauthError("invalid_grant", "This connection was revoked. Connect again.")
+  }
+  if (taken) await settlePendingOpenRouter(store, grant.id, taken)
+  await relistGrant(store, touched)
   try {
     return await issueTokens(store, touched, dataKey, scopes, record.resource, now)
   } finally {
@@ -532,7 +865,12 @@ export type AuthenticatedGrant = { grant: Grant; scopes: McpScope[]; dataKey: Bu
 
 export type AuthResult = { ok: true; value: AuthenticatedGrant } | { ok: false; error: "invalid_token"; description: string }
 
-/** Checks a bearer token for the MCP endpoint and opens the grant's data key with it. */
+/**
+ * Checks a bearer token for the MCP endpoint and opens the grant's data key with it. With the data
+ * key open, an OpenRouter key handed over from /connect is moved into the grant (see
+ * absorbPendingOpenRouter), so this very request already hires with it. A failure to move it never
+ * fails the request: the key keeps waiting for the next one.
+ */
 export async function authenticateAccessToken(store: KvStore, token: string | null, origin: string, now: Date = new Date()): Promise<AuthResult> {
   const invalid = (description: string): AuthResult => ({ ok: false, error: "invalid_token", description })
   if (!token || !isTokenOf("access", token)) return invalid("Missing or malformed access token.")
@@ -543,7 +881,18 @@ export async function authenticateAccessToken(store: KvStore, token: string | nu
   if (!grant || !grant.active) return invalid("This connection was revoked in the browser.")
   const dataKey = unwrapDataKey(record.wrapped, token, grant.id, "access")
   if (!dataKey) return invalid("The access token could not be opened.")
-  return { ok: true, value: { grant, scopes: record.scopes, dataKey } }
+  let served = grant
+  try {
+    const absorbed = await absorbPendingOpenRouter(store, grant, dataKey)
+    if (!absorbed) {
+      dataKey.fill(0)
+      return invalid("This connection was revoked in the browser.")
+    }
+    served = absorbed
+  } catch {
+    // The store or the sealing failed: serve the grant as it was; the key waits for the next request.
+  }
+  return { ok: true, value: { grant: served, scopes: record.scopes, dataKey } }
 }
 
 /** The wallet seed of an authenticated grant. The caller zeroes it after use. */

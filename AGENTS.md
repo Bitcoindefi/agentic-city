@@ -249,12 +249,51 @@ File layout:
 | `lib/mcp/hire.ts` | `hireOverMcp()` and `walletStatus()`: scopes, caps and approvals, model choice, then main's hire |
 | `lib/mcp/roster.ts` | The team snapshot a grant keeps (`normalizeTeam()`, `rosterFor()`, `agentModel()`) |
 | `lib/mcp/oauth.ts` | Clients, codes, tokens, grants; `authenticateAccessToken()`, `openGrantSeed()`, `openGrantOpenRouterKey()` |
-| `lib/mcp/crypto.ts` | Custody envelope: per-grant data key wrapped with HKDF over the server secret and the raw token; `sealGrantSecret()` / `openGrantSecret()` |
+| `lib/mcp/crypto.ts` | Custody envelope: per-grant data key wrapped with HKDF over the server secret and the raw token; `sealGrantSecret()` / `openGrantSecret()`; `sealPendingSecret()` / `openPendingSecret()` for a key waiting for a grant's next request |
+| `lib/mcp/viewer.ts` | `readGrantViewer()`: the browser id and Google owner tag the grant routes check ownership with |
 | `lib/mcp/approvals.ts` | Pending approvals for a hire over a cap |
 | `lib/mcp/http.ts`, `lib/mcp/page-request.ts` | Response and CORS helpers; a Request built from a page's cookies |
 | `app/api/mcp/oauth/*`, `app/.well-known/*` | OAuth endpoints (register, authorize, token, revoke) and discovery metadata |
-| `app/api/mcp/grants`, `app/api/mcp/approvals` | Connected clients (list, disconnect) and approval decisions, for the browser |
+| `app/api/mcp/grants`, `app/api/mcp/grants/[id]/openrouter`, `app/api/mcp/approvals` | Connected clients (list, disconnect, hand over OpenRouter) and approval decisions, for the browser |
 | `app/mcp/authorize`, `app/mcp/approve`, `components/mcp/*` | Consent page and form, the over-cap approval page, the connected-clients panel |
+
+Grant ownership: at consent the grant stores `owner` (`{ kind: "google" | "browser", tag }`), resolved
+like the chat does (`resolveAgentOwner()`: the Google owner tag when signed in, else the approving
+browser). Only the keyed tag is stored, never an email. `grant.uid` stays the approving browser: the
+agents' wallet and the per-browser daily spend follow it. `grantOwner()` in `lib/mcp/oauth.ts`
+returns the stored owner, or `browserOwner(grant.uid)` for grants approved before the field
+existed; `createMcpDeps()` takes its owner tag from it (owner attestation and 8004 reputation). A
+Google-owned grant is indexed under both `mcp:grantset:browser:<uid>` and
+`mcp:grantset:google:<tag>`; `listGrants()`, `revokeGrant()` and `setPendingOpenRouterKey()` take
+a `GrantViewer` (`{ uid, googleTag }`, built by `readGrantViewer()` in `lib/mcp/viewer.ts`) and
+allow the approving browser or the grant's Google owner.
+
+Redis keys of a grant (production may hold data from every version, so all of them stay readable):
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `mcp:grant:<id>` | JSON string | The grant. Every write of an existing grant goes through `writeLiveGrant()` |
+| `mcp:grant-revoked:<id>` | string | Tombstone, written before the grant is deleted (`eraseGrant()`); outlives any grant write, so a revocation sticks |
+| `mcp:grantset:browser:<uid>`, `mcp:grantset:google:<tag>` | Redis set | Per-owner index (SADD is atomic, so concurrent exchanges never drop an id). Every token refresh SADDs the grant again (`relistGrant()`), so a set outlives every grant it lists |
+| `mcp:grants:<uid>` | JSON array | Legacy index, the only one 54eb3b7 reads. Never deleted: read together with the browser's set, and kept as a mirror (`updateLegacyIndex()`: new grants appended, revoked and evicted ones removed) so a rollback to 54eb3b7 still lists and revokes every grant. Drop the mirror once no rollback target reads it. Do not SADD to it: WRONGTYPE |
+| `mcp:grant-or-pending:<id>` | JSON string | An OpenRouter key handed over from `/connect`, waiting for the client's next request (7 days TTL) |
+
+OpenRouter after consent: the data key that seals `grant.openrouter` opens only with a raw token,
+which the browser never has. `POST /api/mcp/grants/<id>/openrouter` (strict same-origin, viewer
+must own the grant, 409 without an OpenRouter cookie) stores the browser's key as
+`mcp:grant-or-pending:<id>`, sealed with `sealPendingSecret()` (AES-256-GCM, HKDF over the server
+secret with the grant id as domain separation, AAD `pending:openrouter:<id>`): the same at-rest
+protection as the sealed cookie it came from. `authenticateAccessToken()` absorbs it with the
+token's data key: seals it into `grant.openrouter` (replacing an older key), writes the grant via
+`writeLiveGrant()` (a revoked grant never comes back) and deletes the pending record. A failure to
+absorb never fails the request. `refreshTokens()` takes the pending key too: it reads the pending
+record first and the grant second, right before its write, so a refresh that overlaps an absorb never
+writes back a grant without the key. `eraseGrant()` deletes the pending record too, and a pending write
+that lands after a tombstone deletes itself. `listGrants()` exposes `pendingOwnModel`, and `google`
+(the viewer's own Google account owns it) apart from `otherAccount` (a Google account that is not the
+viewer's: signed out, or another account on a shared browser); the panel
+(`components/mcp/mcp-clients-panel.tsx`) shows "Usar mi OpenRouter" / "Cambiar OpenRouter" when
+`GET /api/mcp/grants` reports `openrouterConnected`.
 
 The hire path reuses main's modules rather than copies: `resolveTarget()` and `recordHireReceipt()`
 from `lib/orchestration/handoff.ts`, `createBalanceCheckedHire()` from `lib/orchestration/deps.ts`

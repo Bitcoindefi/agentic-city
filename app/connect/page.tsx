@@ -125,11 +125,11 @@ export default async function ConnectPage() {
           </p>
           <p className="text-sm leading-6 text-slate-300">
             Tus agentes responden con tu propio OpenRouter, conectado con tu cuenta: conectalo antes de aprobar (o desde la
-            misma página de aprobación) y la conexión lo usa. Si ya aprobaste un cliente sin OpenRouter, conectalo y volvé a
-            conectar el cliente.
+            misma página de aprobación) y la conexión lo usa. Si ya aprobaste un cliente sin OpenRouter, conectalo y tocá
+            «Usar mi OpenRouter» en ese cliente, más abajo: se aplica la próxima vez que el cliente se conecte.
           </p>
           <a
-            href="/api/connections/openrouter/start?returnTo=%2Fconnect"
+            href="/api/connections/openrouter/start?returnTo=%2Fconnect%23contratar"
             className="inline-flex min-h-10 items-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 font-mono text-[11px] font-semibold uppercase tracking-[.14em] text-cyan-100 hover:bg-cyan-300/15"
           >
             Conectar OpenRouter con tu cuenta
@@ -142,9 +142,10 @@ export default async function ConnectPage() {
           </p>
           <h3 className="pt-3 font-mono text-xs font-bold uppercase tracking-[0.12em] text-cyan-200">Tus conexiones y la billetera que paga</h3>
           <p className="text-sm leading-6 text-slate-300">
-            Estos son los clientes que aprobaste desde este navegador. Desconectá el que ya no uses: se borra su copia cifrada
+            Estos son los clientes que aprobaste desde este navegador o con tu cuenta de Google. Desconectá el que ya no uses: se borra su copia cifrada
             de la clave de la billetera (y de tu OpenRouter) y sus tokens dejan de andar al instante. Abajo está la billetera de
-            tus agentes, la que paga cada contratación: cargala con USDC de devnet si te quedaste sin saldo.
+            tus agentes en este navegador: paga lo que contratan los clientes que aprobaste desde acá. Cargala con USDC de
+            devnet si te quedaste sin saldo. Un cliente que aprobaste en otro dispositivo paga con la billetera de ese navegador.
           </p>
           <ConnectedClients />
         </Step>

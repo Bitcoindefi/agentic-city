@@ -10,6 +10,13 @@ vi.mock("@/lib/orchestration/wallet", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/orchestration/wallet")>()),
   createOrchestratorFetch: () => paidState.fetch,
 }))
+// Google sign-in: no session unless a test signs the person in.
+const userAuth = vi.hoisted(() => ({ getSessionUser: vi.fn(), isGoogleConfigured: vi.fn() }))
+vi.mock("@/lib/auth/user-auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/auth/user-auth")>()),
+  getSessionUser: userAuth.getSessionUser,
+  isGoogleConfigured: userAuth.isGoogleConfigured,
+}))
 
 import { POST as mcpPost, GET as mcpGet, DELETE as mcpDelete, OPTIONS as mcpOptions } from "@/app/api/mcp/route"
 import { GET as prmRoot, OPTIONS as prmOptions } from "@/app/.well-known/oauth-protected-resource/route"
@@ -20,6 +27,7 @@ import { POST as token, OPTIONS as tokenOptions } from "@/app/api/mcp/oauth/toke
 import { POST as revoke, OPTIONS as revokeOptions } from "@/app/api/mcp/oauth/revoke/route"
 import { POST as authorize } from "@/app/api/mcp/oauth/authorize/route"
 import { GET as grantsGet, DELETE as grantsDelete } from "@/app/api/mcp/grants/route"
+import { POST as handOpenRouter } from "@/app/api/mcp/grants/[id]/openrouter/route"
 import { POST as approvalsPost } from "@/app/api/mcp/approvals/route"
 import { AGENT_WALLET_COOKIE, agentWalletCookie, createAgentWallet } from "@/lib/agent-wallet/cookie"
 import { BROWSER_ID_COOKIE, browserIdCookie } from "@/lib/identity/browser-id"
@@ -28,7 +36,7 @@ import { seal } from "@/lib/connections/sealed-cookie"
 import { evaluateAuth, isMcpRoute, isPublicMcpDoor } from "@/lib/auth/middleware"
 import { PUBLIC_MCP_PATH } from "@/lib/mcp/config"
 import { OWNER_HEADER, verifyOwnerAttestation } from "@/lib/orchestration/owner-attestation"
-import { browserOwner } from "@/lib/solana/agent-owner"
+import { browserOwner, ownerTagFor } from "@/lib/solana/agent-owner"
 import { createApproval, getApproval } from "@/lib/mcp/approvals"
 import { createMemoryStore, setKvStoreForTests, type KvStore } from "@/lib/security/kv-store"
 import { fakeWalletRpc } from "@/__tests__/helpers/fake-wallet-rpc"
@@ -93,6 +101,8 @@ describe("MCP routes", () => {
     rpcState.current = (await fakeWalletRpc()).rpc
     paidState.fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, result: "respuesta", receipt: { transaction: "sigABC" } })))
     vi.spyOn(console, "error").mockImplementation(() => undefined)
+    userAuth.getSessionUser.mockReset().mockResolvedValue(null)
+    userAuth.isGoogleConfigured.mockReset().mockReturnValue(false)
   })
   afterEach(() => {
     process.env = { ...env }
@@ -325,7 +335,7 @@ describe("MCP routes", () => {
     expect(stored).not.toContain(PERSON_KEY)
 
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies, origin: "https://evil.example" } }))).status).toBe(403)
-    expect(await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`))).json()).toEqual({ ok: true, clients: [] })
+    expect(await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`))).json()).toEqual({ ok: true, clients: [], google: { enabled: false, signedIn: false }, openrouterConnected: false })
 
     const del = (body: unknown, headers: Record<string, string>) => grantsDelete(new Request(`${ORIGIN}/api/mcp/grants`, { method: "DELETE", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }))
     expect((await del({ id: listed.clients[0].id }, { cookie: cookies })).status).toBe(403) // no Origin: not strict same-origin
@@ -339,6 +349,141 @@ describe("MCP routes", () => {
     setKvStoreForTests({ ...store, get: vi.fn().mockRejectedValue(new Error("down")) })
     expect((await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).status).toBe(503)
     expect((await del({ id: listed.clients[0].id }, { cookie: cookies, origin: ORIGIN })).status).toBe(503)
+  })
+
+  it("OpenRouter connected after the approval reaches the client on its next request, without reconnecting it", async () => {
+    const wallet = await createAgentWallet(UID)
+    rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
+    const without = cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID)])
+    const withOpenRouter = cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()])
+    const { tokens } = await connect(without)
+
+    // No model yet: hire_agent says where to hand one over, and nothing is paid.
+    const before = (await (await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)).json()).result
+    expect(before.isError).toBe(true)
+    expect(paidState.fetch).not.toHaveBeenCalled()
+
+    const listed = await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: without } }))).json()
+    expect(listed.openrouterConnected).toBe(false)
+    expect(listed.clients[0]).toMatchObject({ ownModel: false, pendingOwnModel: false })
+    const id = listed.clients[0].id as string
+    const hand = (grantId: string, headers: Record<string, string>) =>
+      handOpenRouter(new Request(`${ORIGIN}/api/mcp/grants/${grantId}/openrouter`, { method: "POST", headers }), { params: Promise.resolve({ id: grantId }) })
+
+    expect((await hand(id, { cookie: withOpenRouter })).status).toBe(403) // no Origin: not strict same-origin
+    expect((await hand(id, { cookie: withOpenRouter, origin: "https://evil.example" })).status).toBe(403)
+    const noLogin = await hand(id, { cookie: without, origin: ORIGIN })
+    expect(noLogin.status).toBe(409)
+    expect((await noLogin.json()).error).toContain("OpenRouter")
+    expect((await hand(id, { cookie: cookieHeader([browserIdCookie("b".repeat(32)), openRouterCookie()]), origin: ORIGIN })).status).toBe(404) // another browser
+    expect((await hand(id, { origin: ORIGIN, cookie: cookieHeader([openRouterCookie()]) })).status).toBe(404) // no browser id
+    expect((await hand("f".repeat(32), { cookie: withOpenRouter, origin: ORIGIN })).status).toBe(404)
+
+    const ok = await hand(id, { cookie: withOpenRouter, origin: ORIGIN })
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toEqual({ ok: true, pending: true })
+    const pending = await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: withOpenRouter } }))).json()
+    expect(pending.openrouterConnected).toBe(true)
+    expect(pending.clients[0]).toMatchObject({ ownModel: false, pendingOwnModel: true })
+    expect(JSON.stringify(pending)).not.toContain(PERSON_KEY)
+    expect(await store.get(`mcp:grant-or-pending:${id}`)).not.toContain(PERSON_KEY)
+
+    // The same access token: the next hire answers with the person's OpenRouter.
+    const hire = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
+    expect((await hire.json()).result.isError).toBeFalsy()
+    const [, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(String(init.body)).agent).toEqual({ name: "Dev", role: "Code", connection: { provider: "openrouter", model: "x-ai/grok-4", apiKey: PERSON_KEY } })
+    expect(await store.get(`mcp:grant-or-pending:${id}`)).toBeNull()
+    const after = await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: without } }))).json()
+    expect(after.clients[0]).toMatchObject({ ownModel: true, pendingOwnModel: false })
+
+    // Disconnecting with a key still waiting deletes it too.
+    expect((await hand(id, { cookie: withOpenRouter, origin: ORIGIN })).status).toBe(200)
+    expect((await grantsDelete(new Request(`${ORIGIN}/api/mcp/grants`, { method: "DELETE", headers: { "content-type": "application/json", cookie: without, origin: ORIGIN }, body: JSON.stringify({ id }) }))).status).toBe(200)
+    expect(await store.get(`mcp:grant-or-pending:${id}`)).toBeNull()
+    expect((await hand(id, { cookie: withOpenRouter, origin: ORIGIN })).status).toBe(404)
+
+    setKvStoreForTests({ ...store, get: vi.fn().mockRejectedValue(new Error("down")) })
+    expect((await hand(id, { cookie: withOpenRouter, origin: ORIGIN })).status).toBe(503)
+  })
+
+  describe("connections owned by the Google account", () => {
+    const OTHER_UID = "b".repeat(32)
+    const signIn = (email: string | null) => {
+      userAuth.getSessionUser.mockResolvedValue(email ? { name: "Ana", email, image: null } : null)
+    }
+    const list = async (cookies: string) => (await (await grantsGet(new Request(`${ORIGIN}/api/mcp/grants`, { headers: { cookie: cookies } }))).json()) as { clients: Array<{ id: string; google: boolean; thisBrowser: boolean }>; google: { enabled: boolean; signedIn: boolean } }
+    const del = (id: string, cookies: string) => grantsDelete(new Request(`${ORIGIN}/api/mcp/grants`, { method: "DELETE", headers: { "content-type": "application/json", origin: ORIGIN, cookie: cookies }, body: JSON.stringify({ id }) }))
+
+    beforeEach(() => {
+      process.env.SOLANA_SERVER_SECRET = "routes-owner-secret"
+      userAuth.isGoogleConfigured.mockReturnValue(true)
+    })
+
+    it("the consent stores the Google owner when signed in, and the browser owner when not", async () => {
+      const mine = cookieHeader([browserIdCookie(UID)])
+      signIn("Ana@Example.com")
+      await connect(mine)
+      signIn(null)
+      await connect(mine)
+      const grants = await Promise.all((await list(mine)).clients.map(async (client) => JSON.parse(await store.get(`mcp:grant:${client.id}`) as string)))
+      expect(grants).toHaveLength(2)
+      expect(grants.map((grant) => grant.owner)).toEqual(expect.arrayContaining([
+        { kind: "google", tag: ownerTagFor("google:ana@example.com") },
+        { kind: "browser", tag: browserOwner(UID)?.tag },
+      ]))
+      // The wallet and the per-browser spend stay with this browser; no email is stored.
+      expect(grants.every((grant) => grant.uid === UID)).toBe(true)
+      expect(JSON.stringify(grants).toLowerCase()).not.toContain("ana@example.com")
+    })
+
+    it("an MCP hire from a Google-owned grant attests the Google owner, like the chat", async () => {
+      const wallet = await createAgentWallet(UID)
+      rpcState.current = (await fakeWalletRpc({ balances: { [wallet.address]: BigInt(30_000) } })).rpc
+      signIn("ana@example.com")
+      const { tokens } = await connect(cookieHeader([agentWalletCookie(wallet), browserIdCookie(UID), openRouterCookie()]))
+      signIn(null)
+      const hire = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hire_agent", arguments: { agentId: "dev", task: "hola" } } }, tokens.access_token)
+      expect((await hire.json()).result.isError).toBeFalsy()
+      const [, init] = (paidState.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+      const header = (init.headers as Record<string, string>)[OWNER_HEADER]
+      expect(verifyOwnerAttestation(header, { agentId: "dev", task: "hola", rail: "solana" })).toEqual({ ownerTag: ownerTagFor("google:ana@example.com") })
+    })
+
+    it("a second browser signed into the same account lists and disconnects it; others cannot", async () => {
+      const mine = cookieHeader([browserIdCookie(UID)])
+      const other = cookieHeader([browserIdCookie(OTHER_UID)])
+      signIn("ana@example.com")
+      const { tokens } = await connect(mine)
+      signIn(null)
+      await connect(mine) // only this browser's
+
+      // The other browser, signed in as Ana: only the account's connection, marked as from elsewhere.
+      signIn("ana@example.com")
+      const seen = await list(other)
+      expect(seen.google).toEqual({ enabled: true, signedIn: true })
+      expect(seen.clients.map((client) => [client.google, client.thisBrowser])).toEqual([[true, false]])
+      const id = seen.clients[0].id
+      // A browser with no id yet, signed in, lists the account's connections too.
+      expect((await list("")).clients.map((client) => client.id)).toEqual([id])
+
+      // Signed out, or signed in as someone else, the other browser sees nothing and cannot revoke.
+      signIn(null)
+      expect(await list(other)).toEqual({ ok: true, clients: [], google: { enabled: true, signedIn: false }, openrouterConnected: false })
+      expect((await del(id, other)).status).toBe(404)
+      signIn("bob@example.com")
+      expect((await list(other)).clients).toEqual([])
+      expect((await del(id, other)).status).toBe(404)
+      expect((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, tokens.access_token)).status).toBe(200)
+
+      // Ana disconnects it from the other browser: gone for the first browser too.
+      signIn("ana@example.com")
+      expect((await del(id, other)).status).toBe(200)
+      expect((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, tokens.access_token)).status).toBe(401)
+      signIn(null)
+      const left = await list(mine)
+      expect(left.clients.map((client) => [client.google, client.thisBrowser])).toEqual([[false, true]])
+    })
   })
 
   it("approvals are decided only from the owning browser, same-origin", async () => {

@@ -50,6 +50,11 @@ export const TTL = {
   pendingClientSeconds: 24 * 60 * 60,
   clientSeconds: 180 * 24 * 60 * 60,
   approvalSeconds: 15 * 60,
+  /**
+   * An OpenRouter key handed to an approved client from /connect waits this long for the client's
+   * next request (an access token lasts an hour; a client idle for a week connects again anyway).
+   */
+  pendingOpenRouterSeconds: 7 * 24 * 60 * 60,
 } as const
 
 export const DEFAULT_GRANT_MAX_USDC_PER_DAY = "0.1"

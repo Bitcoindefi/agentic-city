@@ -4,6 +4,7 @@ import { createMcpDeps } from "@/lib/mcp/deps"
 import { errorRedirect, successRedirect } from "@/lib/mcp/oauth"
 import { DEFAULT_OPENROUTER_MODEL, DEFAULT_ROSTER, agentModel, normalizeTeam, rosterFor } from "@/lib/mcp/roster"
 import { resolveTarget } from "@/lib/orchestration/handoff"
+import { browserOwner } from "@/lib/solana/agent-owner"
 
 describe("MCP config", () => {
   it("defaults the client cap to 0.1 USDC/day, never above the browser cap", () => {
@@ -117,10 +118,29 @@ describe("MCP roster", () => {
     const uid = "a".repeat(32)
     const url = "http://localhost:3919/api/mcp"
     const key = { MCP_AGENT_API_KEY: "fake-hosted-key-123456" }
-    expect(createMcpDeps(url, uid, { ...key }).hostedReady).toBe(true)
-    const off = createMcpDeps(url, uid, { ...key, MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })
+    expect(createMcpDeps(url, { uid }, { ...key }).hostedReady).toBe(true)
+    const off = createMcpDeps(url, { uid }, { ...key, MCP_HOSTED_MAX_HIRES_PER_DAY: "0" })
     expect(off.hostedReady).toBe(false)
     expect(off.hostedHiresPerDay).toBe(0)
-    expect(createMcpDeps(url, uid, {}).hostedReady).toBe(false)
+    expect(createMcpDeps(url, { uid }, {}).hostedReady).toBe(false)
+  })
+
+  it("takes the owner tag from the grant's owner, and from its browser for older grants", () => {
+    const saved = process.env.SOLANA_SERVER_SECRET
+    process.env.SOLANA_SERVER_SECRET = "mcp-deps-owner-secret"
+    try {
+      const uid = "a".repeat(32)
+      const url = "http://localhost:3919/api/mcp"
+      const google = { kind: "google" as const, tag: "c3".repeat(10) }
+      expect(createMcpDeps(url, { uid, owner: google }, {}).ownerTag).toBe(google.tag)
+      // A grant approved before owners were stored attests with its browser, as before.
+      expect(createMcpDeps(url, { uid }, {}).ownerTag).toBe(browserOwner(uid)?.tag)
+      expect(browserOwner(uid)?.tag).toMatch(/^[0-9a-f]{20}$/)
+      delete process.env.SOLANA_SERVER_SECRET
+      expect(createMcpDeps(url, { uid }, {}).ownerTag).toBeNull()
+    } finally {
+      if (saved === undefined) delete process.env.SOLANA_SERVER_SECRET
+      else process.env.SOLANA_SERVER_SECRET = saved
+    }
   })
 })

@@ -85,7 +85,7 @@ export function connectPageUrl(origin: string): string {
 export function noModelMessage(origin: string): string {
   return "No model is connected to this MCP connection, so nothing was paid. " +
     `Ask the person to connect OpenRouter with their own login (no API key to paste) at ${connectPageUrl(origin)}, ` +
-    "then reconnect this client so its approval includes it. The reading tools (my_team, wallet_status and the city tools) keep working."
+    "and hand it to this client from the connected clients there; this client uses it from its next request. The reading tools (my_team, wallet_status and the city tools) keep working."
 }
 
 /** The signer of a grant's agents' wallet, checked against the address it was approved with. */
@@ -192,7 +192,7 @@ export async function hireOverMcp(deps: McpHireDeps, auth: AuthenticatedGrant, i
         return {
           ok: false,
           message: `This server reached its limit of ${maxHosted} hires on the city's hosted model for today (UTC); it runs on the operator's key. ` +
-            `Try again tomorrow, or ask the person to connect their own OpenRouter at ${connectPageUrl(deps.origin)} and reconnect this client. Nothing was paid.`,
+            `Try again tomorrow, or ask the person to connect their own OpenRouter at ${connectPageUrl(deps.origin)} and hand it to this client there. Nothing was paid.`,
         }
       }
       reservations.push(ceiling)

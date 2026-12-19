@@ -10,6 +10,11 @@ const navigation = vi.hoisted(() => ({
   }),
 }))
 vi.mock("next/navigation", () => navigation)
+const owner = vi.hoisted(() => ({ resolve: vi.fn(async (): Promise<{ kind: "google" | "browser"; tag: string } | null> => null) }))
+vi.mock("@/lib/solana/agent-owner", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/solana/agent-owner")>()),
+  resolveAgentOwner: owner.resolve,
+}))
 vi.mock("@/lib/mcp/page-request", () => ({
   pageRequest: async (path: string) => new Request(`https://agentic-city.test${path}`),
 }))
@@ -82,6 +87,17 @@ describe("/mcp/authorize page", () => {
     expect(html).toContain("Rechazar")
     expect(html).toContain(`value="${ORIGIN}/api/mcp"`)
     expect(navigation.redirect).not.toHaveBeenCalled()
+  })
+
+  it("says who will own the connection: this browser, or the Google account signed in", async () => {
+    owner.resolve.mockResolvedValueOnce(null)
+    expect(await render(valid())).toContain("Queda solo en este navegador")
+    owner.resolve.mockResolvedValueOnce({ kind: "browser", tag: "0".repeat(20) })
+    expect(await render(valid())).toContain("Queda solo en este navegador")
+    owner.resolve.mockResolvedValueOnce({ kind: "google", tag: "a1".repeat(10) })
+    const signedIn = await render(valid())
+    expect(signedIn).toContain("Queda en tu cuenta de Google")
+    expect(signedIn).not.toContain("Queda solo en este navegador")
   })
 })
 
